@@ -198,8 +198,8 @@ func (t *Tunnel) reportLoss() {
 				continue
 			}
 			st := t.session.Stats()
-			t.trace("ptcp counters sent=%d peer_recv=%d out_unacked=%d out_msgs=%d recv=%d peer_sent=%d in_skew=%d realms=%d",
-				st.Sent, st.PeerRecv, st.OutBytes(), st.OutMsgs(),
+			t.trace("ptcp counters sent=%d peer_recv=%d out_unacked=%d lmid=%d peer_rmid=%d out_msgs=%d recv=%d peer_sent=%d in_skew=%d realms=%d",
+				st.Sent, st.PeerRecv, st.OutBytes(), st.LMID, st.PeerRMID, st.OutMsgs(),
 				st.Recv, st.PeerSent, st.InBytes(), t.ActiveRealms())
 		}
 	}
@@ -526,8 +526,8 @@ func (t *Tunnel) sendHeartbeat() {
 	// outstanding bytes the device ought to consume.
 	if t.outboundStalled() {
 		st := t.session.Stats()
-		t.errorf("device stopped consuming our data (unacked=%d for >%s), closing tunnel",
-			st.OutBytes(), outboundStallTimeout)
+		t.errorf("device stopped consuming our data (unacked=%d lmid=%d peer_rmid=%d out_msgs=%d for >%s), closing tunnel",
+			st.OutBytes(), st.LMID, st.PeerRMID, st.OutMsgs(), outboundStallTimeout)
 		t.Close()
 	}
 }
