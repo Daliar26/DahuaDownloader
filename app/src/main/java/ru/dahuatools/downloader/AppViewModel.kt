@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /** Сколько раз пробовать докачать файл автоматически после восстановления связи. */
-private const val MAX_AUTO_RETRIES = 0
+private const val MAX_AUTO_RETRIES = 2
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -596,7 +596,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Повторить вручную: начнёт загрузку заново с начала. */
+    /** Повтор: DownloadPieceFile продолжает с текущего размера; DownloadByTimeEx начинает интервал заново. */
     fun retryJob(id: String) {
         if (!connected) {
             message = "Сначала подключитесь к регистратору"
@@ -606,7 +606,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (!it.active) {
                 // DONE сбрасывается на скачивание заново (временный файл уже удалён при успехе),
                 // ERROR/CANCELED продолжат с того места, где остался временный файл.
-                it.copy(status = JobStatus.QUEUED, message = "", progress = 0, retryCount = 0)
+                it.copy(
+                    status = JobStatus.QUEUED,
+                    message = if (it.deviceFile == "__DOWNLOAD_BY_TIME__")
+                        "Повтор начнёт интервал сначала"
+                    else "Продолжение с сохранённого смещения",
+                    progress = 0,
+                    retryCount = 0
+                )
             } else it
         }
         launchJob(id)
@@ -684,8 +691,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     if (job.status != JobStatus.QUEUED) return@withPermit
                     val tmpDav = tempDavFile(id)
                     val byTime = job.deviceFile == "__DOWNLOAD_BY_TIME__"
-                    tmpDav.delete()
-                    val resuming = false
+                    // DownloadByTimeEx has no byte-offset parameter; a retry must
+                    // restart that interval into a clean DAV file. DownloadPieceFile
+                    // is offset-based, so preserve its partial file across retries.
+                    if (byTime) tmpDav.delete()
+                    val resuming = !byTime && tmpDav.exists() && tmpDav.length() > 0L
 
                     update(id) {
                         it.copy(
@@ -694,10 +704,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             else "Скачивание с регистратора…"
                         )
                     }
-                    DiagnosticLog.write("INFO", "DOWNLOAD", "Задача ${job.id}: старт; режим=${if (byTime) "DownloadByTimeEx, один файл" else "DownloadPieceFile"}; канал=${job.camera}; период=${job.from}..${job.to}; файл=${tmpDav.absolutePath}; resumeDisabled=true")
+                    DiagnosticLog.write("INFO", "DOWNLOAD", "Задача ${job.id}: старт; режим=${if (byTime) "DownloadByTimeEx, один файл" else "DownloadPieceFile"}; канал=${job.camera}; период=${job.from}..${job.to}; файл=${tmpDav.absolutePath}; resumeDisabled=${byTime}; resumeOffset=${if (byTime) 0L else tmpDav.length()}")
                     addLog(
-                        (if (resuming) "Старт: " else "Старт: ") + job.title +
-                            if (resuming) " (с начала)" else if (byTime) " (единый файл за интервал)" else ""
+                        "Старт: " + job.title +
+                            if (resuming) " (продолжение с ${tmpDav.length() / 1024 / 1024} МБ)"
+                            else if (byTime) " (единый файл за интервал)" else ""
                     )
                     val progressLastAt = AtomicLong(0L)
                     val progressLastPct = AtomicInteger(-1)
@@ -790,11 +801,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     tempMp4File(id).delete()
                 }
             } catch (e: CancellationException) {
-                // Частичный файл не используется; новый запуск начнётся с нуля.
-                update(id) { it.copy(status = JobStatus.CANCELED, message = "Остановлено; повтор начнётся сначала") }
+                // Piece-file downloads retain the already written bytes; interval downloads restart.
+                update(id) {
+                    it.copy(
+                        status = JobStatus.CANCELED,
+                        message = if (it.deviceFile == "__DOWNLOAD_BY_TIME__")
+                            "Остановлено; повтор интервала начнётся сначала"
+                        else "Остановлено; частичный файл сохранён для продолжения"
+                    )
+                }
                 throw e
             } catch (e: SdkException) {
-                // Частичный файл будет удалён при следующем запуске.
+                // Partial DownloadPieceFile data is retained for a later offset-based retry.
                 update(id) { it.copy(status = JobStatus.ERROR, message = e.message ?: "Ошибка") }
                 appendP2pDiagnostics("DOWNLOAD/P2P-FAIL")
                 DiagnosticLog.write("ERROR", "DOWNLOAD", "Задача $id завершилась SdkException: ${e.message}; временный файл=${tempDavFile(id).absolutePath}; размер=${tempDavFile(id).length()}")
