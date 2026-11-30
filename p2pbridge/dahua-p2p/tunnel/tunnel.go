@@ -616,7 +616,17 @@ func (t *Tunnel) reader() {
 					ch <- true
 					delete(t.connCh, realm)
 				} else {
-					t.errorf("reader: StatusConnect for unknown realm=%d", realm)
+					// Some devices retransmit CONN after the first BIND ACK. The
+					// first packet already completed Dial and removed connCh; a
+					// duplicate for an active realm is harmless, not a tunnel error.
+					t.realmsMu.RLock()
+					_, active := t.realms[realm]
+					t.realmsMu.RUnlock()
+					if active {
+						t.trace("reader: duplicate StatusConnect for active realm=%d", realm)
+					} else {
+						t.trace("reader: stale StatusConnect for unknown realm=%d", realm)
+					}
 				}
 				t.connChMu.Unlock()
 			} else if status == ptcp.StatusDisconnect {
