@@ -481,7 +481,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         val code = e.message.orEmpty()
                         if (p2pEnabled && (
                                 code.contains("0x80000204", ignoreCase = true) ||
-                                code.contains("0x80000181", ignoreCase = true) ||
+                                // 0x80000181 = NET_ERROR_GET_INSTANCE, not a transport failure.
+                                // Recreating P2P here destroys a still-live NetSDK TCP session.
                                 code.contains("0x80000002", ignoreCase = true) ||
                                 code.contains("NET_NETWORK_ERROR", ignoreCase = true)
                             )) {
