@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /** Сколько раз пробовать докачать файл автоматически после восстановления связи. */
-private const val MAX_AUTO_RETRIES = 3
+private const val MAX_AUTO_RETRIES = 2
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -278,7 +278,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     if (useP2p) {
                         addLog("P2P: запуск моста; ожидаю локальный TCP-прокси")
                         val p2pError = P2pBridge.start(serial, login, pass, 37778, 37777)
-                        if (p2pError.isNotBlank()) throw SdkException(p2pError)
+                        if (p2pError.isNotBlank()) {
+                            DiagnosticLog.write("ERROR", "P2P/START", "$p2pError\n${P2pBridge.diagnostics()}")
+                            throw SdkException(p2pError)
+                        }
                         p2pStarted = true
                         addLog("P2P-туннель установлен; проверяю соединение NetSDK")
                     }
@@ -424,6 +427,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             P2pBridge.stop()
             val startError = P2pBridge.start(p2pSerial.trim(), user.trim(), p2pPassword, 37778, 37777)
             if (startError.isNotBlank()) {
+                val failedDiagnostics = P2pBridge.diagnostics()
+                DiagnosticLog.write("ERROR", "P2P/RECONNECT", "$startError\n$failedDiagnostics")
                 throw SdkException("Не удалось восстановить P2P: $startError")
             }
             p2pStarted = true
@@ -447,6 +452,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 throw e
             }
+        }
+    }
+
+    /**
+     * NET_ERROR_GET_INSTANCE (0x80000181) — NetSDK не смог получить служебный
+     * экземпляр на регистраторе; это не обрыв транспорта. Лог 2026-11-30 показал,
+     * что снос P2P в ответ на эту ошибку оставляет NVR на минуты в состоянии
+     * "authentication failed" / "device not found". Поэтому повторяем только
+     * NetSDK login поверх того же живого туннеля (новый TCP realm), туннель не трогаем.
+     */
+    private suspend fun softRelogin(staleHandle: Long) {
+        p2pReconnectMutex.withLock {
+            if (loginHandle != staleHandle) {
+                DiagnosticLog.write("INFO", "P2P/SOFT-RELOGIN", "loginHandle уже обновлён другим потоком; пропускаю")
+                return@withLock
+            }
+            if (!P2pBridge.isRunning()) {
+                // Туннель закрыт — это задача ensureP2pSession, а не мягкого повтора.
+                throw SdkException("P2P-туннель закрыт; мягкий повторный вход невозможен")
+            }
+            DiagnosticLog.write("WARN", "P2P/SOFT-RELOGIN", "Повторный NetSDK login без перезапуска P2P; старый handle=$staleHandle")
+            runCatching { NetSdk.logout(staleHandle) }
+            val info = NetSdk.login("127.0.0.1", 37778, user.trim(), p2pPassword)
+            loginHandle = info.handle
+            DiagnosticLog.write("INFO", "P2P/SOFT-RELOGIN", "Новый handle=${info.handle}; ${P2pBridge.health()}")
         }
     }
 
@@ -474,9 +504,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     } catch (e: SdkException) {
                         val code = e.message.orEmpty()
-                        if (p2pEnabled && (code.contains("0x80000204") || code.contains("0x80000181"))) {
-                            DiagnosticLog.write("WARN", "SEARCH/RECOVERY", "FindFile failed on P2P handle=$handleUsed; one reconnect-and-retry: $code")
+                        if (p2pEnabled && (
+                                code.contains("0x80000204", ignoreCase = true) ||
+                                // 0x80000181 = NET_ERROR_GET_INSTANCE, not a transport failure.
+                                // Recreating P2P here destroys a still-live NetSDK TCP session.
+                                code.contains("0x80000002", ignoreCase = true) ||
+                                code.contains("NET_NETWORK_ERROR", ignoreCase = true)
+                            )) {
+                            DiagnosticLog.write("WARN", "SEARCH/RECOVERY", "FindFile transport/session failure on P2P handle=$handleUsed; reconnect-and-retry once: $code")
                             ensureP2pSession(forceReconnect = true, staleHandle = handleUsed)
+                            NetSdk.findRecordings(
+                                loginHandle, q.channel0, NetSdk.netTime(q.from), NetSdk.netTime(q.to), 500
+                            )
+                        } else if (p2pEnabled && code.contains("0x80000181", ignoreCase = true)) {
+                            DiagnosticLog.write("WARN", "SEARCH/RECOVERY", "FindFile NET_ERROR_GET_INSTANCE handle=$handleUsed; повтор через новый NetSDK login, туннель не трогаю")
+                            softRelogin(handleUsed)
                             NetSdk.findRecordings(
                                 loginHandle, q.channel0, NetSdk.netTime(q.from), NetSdk.netTime(q.to), 500
                             )
@@ -514,7 +556,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Скачать один найденный файл. Если эта запись уже когда-то начинала скачиваться
-     * (ошибка или отмена), продолжает тот же файл с места остановки, а не с начала.
+     * (ошибка или отмена), запускает загрузку заново с начала.
      */
     /** Добавить одну задачу на весь выбранный интервал, не на каждый сегмент архива. */
     fun downloadInterval() {
@@ -564,7 +606,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 message = "Эта запись уже в загрузках"
                 return
             }
-            message = if (existing.status == JobStatus.DONE) "Скачивание заново" else "Продолжаю докачку"
+            message = if (existing.status == JobStatus.DONE) "Скачивание заново" else "Повторное скачивание с начала"
             retryJob(existing.id)
             return
         }
@@ -586,7 +628,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Повторить вручную: продолжит докачку с уже скачанного места, а не с начала. */
+    /** Повтор: DownloadPieceFile продолжает с текущего размера; DownloadByTimeEx начинает интервал заново. */
     fun retryJob(id: String) {
         if (!connected) {
             message = "Сначала подключитесь к регистратору"
@@ -596,8 +638,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (!it.active) {
                 // DONE сбрасывается на скачивание заново (временный файл уже удалён при успехе),
                 // ERROR/CANCELED продолжат с того места, где остался временный файл.
-                val progress = if (it.status == JobStatus.DONE) 0 else it.progress
-                it.copy(status = JobStatus.QUEUED, message = "", progress = progress)
+                it.copy(
+                    status = JobStatus.QUEUED,
+                    message = if (it.deviceFile == "__DOWNLOAD_BY_TIME__")
+                        "Повтор начнёт интервал сначала"
+                    else "Продолжение с сохранённого смещения",
+                    progress = 0,
+                    retryCount = 0
+                )
             } else it
         }
         launchJob(id)
@@ -621,8 +669,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         persistJobs()
     }
 
+    /**
+     * Сохраняет низкоуровневый PTCP trace из Go-моста в общий журнал Android.
+     * Без этого экспорт содержал только ошибку NetSDK, но терял счётчики потерь PTCP.
+     */
+    private fun appendP2pDiagnostics(tag: String) {
+        if (!p2pEnabled) return
+        try {
+            DiagnosticLog.write("INFO", tag, "P2P health: ${P2pBridge.health()}")
+            P2pBridge.diagnostics().lineSequence()
+                .filter { it.isNotBlank() }
+                .forEach { DiagnosticLog.write("TRACE", "P2P", it) }
+        } catch (e: Throwable) {
+            DiagnosticLog.write("WARN", tag, "Не удалось получить P2P diagnostics: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
     fun exportDiagnosticLog(): String {
         return try {
+            appendP2pDiagnostics("LOGGER/P2P-SNAPSHOT")
             val ctx = getApplication<Application>()
             val src = DiagnosticLog.file(ctx)
             if (!src.exists() || src.length() == 0L) return "Журнал пока пуст"
@@ -636,7 +701,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun fullDiagnosticLog(): String = DiagnosticLog.read(getApplication())
+    fun fullDiagnosticLog(): String {
+        appendP2pDiagnostics("LOGGER/P2P-SNAPSHOT")
+        return DiagnosticLog.read(getApplication())
+    }
 
     private fun tempDavFile(id: String): File =
         File(Storage.tempDir(getApplication()), "$id.dav")
@@ -655,7 +723,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     if (job.status != JobStatus.QUEUED) return@withPermit
                     val tmpDav = tempDavFile(id)
                     val byTime = job.deviceFile == "__DOWNLOAD_BY_TIME__"
-                    val resuming = !byTime && tmpDav.exists() && tmpDav.length() > 0
+                    // DownloadByTimeEx has no byte-offset parameter; a retry must
+                    // restart that interval into a clean DAV file. DownloadPieceFile
+                    // is offset-based, so preserve its partial file across retries.
+                    if (byTime) tmpDav.delete()
+                    val resuming = !byTime && tmpDav.exists() && tmpDav.length() > 0L
 
                     update(id) {
                         it.copy(
@@ -664,10 +736,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             else "Скачивание с регистратора…"
                         )
                     }
-                    DiagnosticLog.write("INFO", "DOWNLOAD", "Задача ${job.id}: старт; режим=${if (byTime) "DownloadByTimeEx, один файл" else "DownloadPieceFile"}; канал=${job.camera}; период=${job.from}..${job.to}; файл=${tmpDav.absolutePath}; продолжение=$resuming")
+                    DiagnosticLog.write("INFO", "DOWNLOAD", "Задача ${job.id}: старт; режим=${if (byTime) "DownloadByTimeEx, один файл" else "DownloadPieceFile"}; канал=${job.camera}; период=${job.from}..${job.to}; файл=${tmpDav.absolutePath}; resumeDisabled=${byTime}; resumeOffset=${if (byTime) 0L else tmpDav.length()}")
                     addLog(
-                        (if (resuming) "Продолжение: " else "Старт: ") + job.title +
-                            if (resuming) " (уже есть ${tmpDav.length() / 1024 / 1024} МБ)" else if (byTime) " (единый файл за интервал)" else ""
+                        "Старт: " + job.title +
+                            if (resuming) " (продолжение с ${tmpDav.length() / 1024 / 1024} МБ)"
+                            else if (byTime) " (единый файл за интервал)" else ""
                     )
                     val progressLastAt = AtomicLong(0L)
                     val progressLastPct = AtomicInteger(-1)
@@ -690,6 +763,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             }
                         }
                         var attempt = 0
+                        var softAttempt = 0
                         while (true) {
                             val handleUsed = loginHandle
                             try {
@@ -697,6 +771,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 break
                             } catch (e: SdkException) {
                                 val errorText = e.message.orEmpty()
+                                // 0x80000181: повторный вход NetSDK поверх живого туннеля, без сноса P2P.
+                                if (p2pEnabled && softAttempt < 2 &&
+                                    errorText.contains("0x80000181", ignoreCase = true)
+                                ) {
+                                    softAttempt++
+                                    DiagnosticLog.write(
+                                        "WARN", "DOWNLOAD/RECOVERY",
+                                        "NET_ERROR_GET_INSTANCE (soft $softAttempt/2, handle=$handleUsed): $errorText. " +
+                                            "Новый NetSDK login поверх того же P2P-туннеля."
+                                    )
+                                    delay(1500L * softAttempt)
+                                    softRelogin(handleUsed)
+                                    continue
+                                }
                                 val recoverableP2pFailure = p2pEnabled &&
                                     (errorText.contains("0x80000204", ignoreCase = true) ||
                                      errorText.contains("0x80000066", ignoreCase = true) ||
@@ -760,18 +848,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     tempMp4File(id).delete()
                 }
             } catch (e: CancellationException) {
-                // Частичный файл НЕ удаляем: это и есть точка, с которой продолжит докачка.
-                update(id) { it.copy(status = JobStatus.CANCELED, message = "Остановлено, можно продолжить") }
+                // Piece-file downloads retain the already written bytes; interval downloads restart.
+                update(id) {
+                    it.copy(
+                        status = JobStatus.CANCELED,
+                        message = if (it.deviceFile == "__DOWNLOAD_BY_TIME__")
+                            "Остановлено; повтор интервала начнётся сначала"
+                        else "Остановлено; частичный файл сохранён для продолжения"
+                    )
+                }
                 throw e
             } catch (e: SdkException) {
-                // Частичный файл тоже остаётся — для докачки после «Повторить» или авто-продолжения.
+                // Partial DownloadPieceFile data is retained for a later offset-based retry.
                 update(id) { it.copy(status = JobStatus.ERROR, message = e.message ?: "Ошибка") }
+                appendP2pDiagnostics("DOWNLOAD/P2P-FAIL")
                 DiagnosticLog.write("ERROR", "DOWNLOAD", "Задача $id завершилась SdkException: ${e.message}; временный файл=${tempDavFile(id).absolutePath}; размер=${tempDavFile(id).length()}")
                 addLog("Ошибка задания: ${e.message}")
             } catch (e: Throwable) {
                 update(id) {
                     it.copy(status = JobStatus.ERROR, message = "Сбой: ${e.javaClass.simpleName}: ${e.message}")
                 }
+                appendP2pDiagnostics("DOWNLOAD/P2P-FAIL")
                 DiagnosticLog.write("ERROR", "DOWNLOAD", "Задача $id: ${e.javaClass.name}: ${e.message}")
                 addLog("Сбой задания: ${e.javaClass.simpleName}: ${e.message}")
             } finally {

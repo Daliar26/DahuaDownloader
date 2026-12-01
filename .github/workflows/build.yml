@@ -56,6 +56,18 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
 
+      - name: Test Dahua P2P bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd p2pbridge
+          go test ./...
+          # dahua-p2p is a nested module, so the line above does not reach it
+          # ("./..." stops at a directory containing its own go.mod).
+          cd dahua-p2p
+          go vet ./...
+          go test -race -count=1 ./...
+
       - name: Build Android P2P bridge (Go)
         shell: bash
         run: |

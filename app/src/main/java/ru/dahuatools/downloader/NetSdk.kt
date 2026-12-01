@@ -435,6 +435,24 @@ object NetSdk {
             if (disconnectGeneration.get() != disconnectAtStart) {
                 throw SdkException("Связь NetSDK оборвалась при запуске stream=$stream (SDK $code)")
             }
+            // NET_NETWORK_ERROR — транспортная ошибка, а не отказ конкретного
+            // видеопотока. Перебор stream=1/2 создаёт дополнительные BIND/realm
+            // запросы через уже нестабильный P2P-туннель и ускоряет его отказ.
+            if (code.equals("0x80000002", ignoreCase = true)) {
+                throw SdkException(
+                    "NetSDK сообщил NET_NETWORK_ERROR при запуске stream=$stream (SDK $code). " +
+                        "Останавливаю перебор потоков и передаю управление восстановлению P2P."
+                )
+            }
+            // NET_ERROR_GET_INSTANCE не зависит от номера потока: в логах 30.11 все три
+            // попытки дали 0x80000181 и заняли ~19 с. Перебор только нагружает туннель;
+            // отдаём ошибку вызывающему, который сделает мягкий повторный вход NetSDK.
+            if (code.equals("0x80000181", ignoreCase = true)) {
+                throw SdkException(
+                    "NetSDK сообщил NET_ERROR_GET_INSTANCE при запуске stream=$stream (SDK $code). " +
+                        "Перебор потоков остановлен: ошибка не зависит от потока."
+                )
+            }
         }
 
         if (handle == 0L) {
@@ -449,6 +467,9 @@ object NetSdk {
         val startedAt = System.currentTimeMillis()
         var lastBytes = -1L
         var lastChangeAt = startedAt
+        var lastFileLen = -1L
+        var lastReportAt = startedAt
+        var lastReportLen = 0L
         try {
             while (!finished.await(250, java.util.concurrent.TimeUnit.MILLISECONDS)) {
                 currentCoroutineContext().ensureActive()
@@ -456,9 +477,23 @@ object NetSdk {
                     throw SdkException("Связь NetSDK оборвалась во время выгрузки; требуется восстановление P2P")
                 }
                 val done = doneKbRef.get()
-                if (done != lastBytes) {
+                val fileLen = target.length()
+                // Растущий файл тоже признак жизни: callback прогресса может приходить
+                // реже, чем данные пишутся на диск.
+                if (done != lastBytes || fileLen != lastFileLen) {
                     lastBytes = done
+                    lastFileLen = fileLen
                     lastChangeAt = System.currentTimeMillis()
+                }
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastReportAt >= 10_000L) {
+                    val kbPerSec = (fileLen - lastReportLen) / 1024L * 1000L / (nowMs - lastReportAt)
+                    trace(
+                        "BYTIME",
+                        "Загрузка идёт: файл=${fileLen / 1024} КБ; callback=$done из ${totalKbRef.get()} КБ; ~$kbPerSec КБ/с"
+                    )
+                    lastReportAt = nowMs
+                    lastReportLen = fileLen
                 }
                 if (System.currentTimeMillis() - lastChangeAt > 120_000L) {
                     throw SdkException("Нет данных от регистратора более 2 минут (SDK ${lastError()})")
