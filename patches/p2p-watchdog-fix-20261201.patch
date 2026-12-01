@@ -1,0 +1,941 @@
+From dccd5ed32780b816c5393e1493c66c074142932b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 23:41:44 +0000
+Subject: [PATCH] fix(p2p): stop watchdog from killing live tunnels; ACK
+ command bodies; tolerant PTCP SYNC wait; soft re-login on 0x181
+
+Hardware logs 2026-11-28 show downloads streaming 11-17 MB through the tunnel
+until the outbound-stall watchdog closed it (18 events, unacked 168-830 B).
+See docs/P2P_ROOT_CAUSE_2026-12-01.md.
+---
+ .github/workflows/build.yml                   |   5 +
+ .../ru/dahuatools/downloader/AppViewModel.kt  |  46 ++++++
+ .../java/ru/dahuatools/downloader/NetSdk.kt   |  28 +++-
+ docs/P2P_ROOT_CAUSE_2026-12-01.md             |  52 +++++++
+ p2pbridge/dahua-p2p/dh/handshake.go           |  35 +----
+ p2pbridge/dahua-p2p/dh/sync.go                |  99 ++++++++++++
+ p2pbridge/dahua-p2p/dh/sync_test.go           | 107 +++++++++++++
+ p2pbridge/dahua-p2p/ptcp/session.go           |  15 +-
+ p2pbridge/dahua-p2p/ptcp/session_test.go      |  51 +++++++
+ p2pbridge/dahua-p2p/tunnel/stall_test.go      |  85 ++++++++++-
+ p2pbridge/dahua-p2p/tunnel/tunnel.go          | 143 ++++++++++++++++--
+ 11 files changed, 623 insertions(+), 43 deletions(-)
+ create mode 100644 docs/P2P_ROOT_CAUSE_2026-12-01.md
+ create mode 100644 p2pbridge/dahua-p2p/dh/sync.go
+ create mode 100644 p2pbridge/dahua-p2p/dh/sync_test.go
+ create mode 100644 p2pbridge/dahua-p2p/ptcp/session_test.go
+
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+index b08ba2d..f28b04d 100644
+--- a/.github/workflows/build.yml
++++ b/.github/workflows/build.yml
+@@ -62,6 +62,11 @@ jobs:
+           set -euo pipefail
+           cd p2pbridge
+           go test ./...
++          # dahua-p2p is a nested module, so the line above does not reach it
++          # ("./..." stops at a directory containing its own go.mod).
++          cd dahua-p2p
++          go vet ./...
++          go test -race -count=1 ./...
+ 
+       - name: Build Android P2P bridge (Go)
+         shell: bash
+diff --git a/app/src/main/java/ru/dahuatools/downloader/AppViewModel.kt b/app/src/main/java/ru/dahuatools/downloader/AppViewModel.kt
+index 353f36b..71f03c8 100644
+--- a/app/src/main/java/ru/dahuatools/downloader/AppViewModel.kt
++++ b/app/src/main/java/ru/dahuatools/downloader/AppViewModel.kt
+@@ -455,6 +455,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
+         }
+     }
+ 
++    /**
++     * NET_ERROR_GET_INSTANCE (0x80000181) — NetSDK не смог получить служебный
++     * экземпляр на регистраторе; это не обрыв транспорта. Лог 2026-11-30 показал,
++     * что снос P2P в ответ на эту ошибку оставляет NVR на минуты в состоянии
++     * "authentication failed" / "device not found". Поэтому повторяем только
++     * NetSDK login поверх того же живого туннеля (новый TCP realm), туннель не трогаем.
++     */
++    private suspend fun softRelogin(staleHandle: Long) {
++        p2pReconnectMutex.withLock {
++            if (loginHandle != staleHandle) {
++                DiagnosticLog.write("INFO", "P2P/SOFT-RELOGIN", "loginHandle уже обновлён другим потоком; пропускаю")
++                return@withLock
++            }
++            if (!P2pBridge.isRunning()) {
++                // Туннель закрыт — это задача ensureP2pSession, а не мягкого повтора.
++                throw SdkException("P2P-туннель закрыт; мягкий повторный вход невозможен")
++            }
++            DiagnosticLog.write("WARN", "P2P/SOFT-RELOGIN", "Повторный NetSDK login без перезапуска P2P; старый handle=$staleHandle")
++            runCatching { NetSdk.logout(staleHandle) }
++            val info = NetSdk.login("127.0.0.1", 37778, user.trim(), p2pPassword)
++            loginHandle = info.handle
++            DiagnosticLog.write("INFO", "P2P/SOFT-RELOGIN", "Новый handle=${info.handle}; ${P2pBridge.health()}")
++        }
++    }
++
+     // ------------------------------------------------------------------ поиск архива
+ 
+     fun search() {
+@@ -491,6 +516,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
+                             NetSdk.findRecordings(
+                                 loginHandle, q.channel0, NetSdk.netTime(q.from), NetSdk.netTime(q.to), 500
+                             )
++                        } else if (p2pEnabled && code.contains("0x80000181", ignoreCase = true)) {
++                            DiagnosticLog.write("WARN", "SEARCH/RECOVERY", "FindFile NET_ERROR_GET_INSTANCE handle=$handleUsed; повтор через новый NetSDK login, туннель не трогаю")
++                            softRelogin(handleUsed)
++                            NetSdk.findRecordings(
++                                loginHandle, q.channel0, NetSdk.netTime(q.from), NetSdk.netTime(q.to), 500
++                            )
+                         } else throw e
+                     }
+                 }
+@@ -732,6 +763,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
+                             }
+                         }
+                         var attempt = 0
++                        var softAttempt = 0
+                         while (true) {
+                             val handleUsed = loginHandle
+                             try {
+@@ -739,6 +771,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
+                                 break
+                             } catch (e: SdkException) {
+                                 val errorText = e.message.orEmpty()
++                                // 0x80000181: повторный вход NetSDK поверх живого туннеля, без сноса P2P.
++                                if (p2pEnabled && softAttempt < 2 &&
++                                    errorText.contains("0x80000181", ignoreCase = true)
++                                ) {
++                                    softAttempt++
++                                    DiagnosticLog.write(
++                                        "WARN", "DOWNLOAD/RECOVERY",
++                                        "NET_ERROR_GET_INSTANCE (soft $softAttempt/2, handle=$handleUsed): $errorText. " +
++                                            "Новый NetSDK login поверх того же P2P-туннеля."
++                                    )
++                                    delay(1500L * softAttempt)
++                                    softRelogin(handleUsed)
++                                    continue
++                                }
+                                 val recoverableP2pFailure = p2pEnabled &&
+                                     (errorText.contains("0x80000204", ignoreCase = true) ||
+                                      errorText.contains("0x80000066", ignoreCase = true) ||
+diff --git a/app/src/main/java/ru/dahuatools/downloader/NetSdk.kt b/app/src/main/java/ru/dahuatools/downloader/NetSdk.kt
+index cc69f27..12c338b 100644
+--- a/app/src/main/java/ru/dahuatools/downloader/NetSdk.kt
++++ b/app/src/main/java/ru/dahuatools/downloader/NetSdk.kt
+@@ -444,6 +444,15 @@ object NetSdk {
+                         "Останавливаю перебор потоков и передаю управление восстановлению P2P."
+                 )
+             }
++            // NET_ERROR_GET_INSTANCE не зависит от номера потока: в логах 30.11 все три
++            // попытки дали 0x80000181 и заняли ~19 с. Перебор только нагружает туннель;
++            // отдаём ошибку вызывающему, который сделает мягкий повторный вход NetSDK.
++            if (code.equals("0x80000181", ignoreCase = true)) {
++                throw SdkException(
++                    "NetSDK сообщил NET_ERROR_GET_INSTANCE при запуске stream=$stream (SDK $code). " +
++                        "Перебор потоков остановлен: ошибка не зависит от потока."
++                )
++            }
+         }
+ 
+         if (handle == 0L) {
+@@ -458,6 +467,9 @@ object NetSdk {
+         val startedAt = System.currentTimeMillis()
+         var lastBytes = -1L
+         var lastChangeAt = startedAt
++        var lastFileLen = -1L
++        var lastReportAt = startedAt
++        var lastReportLen = 0L
+         try {
+             while (!finished.await(250, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                 currentCoroutineContext().ensureActive()
+@@ -465,10 +477,24 @@ object NetSdk {
+                     throw SdkException("Связь NetSDK оборвалась во время выгрузки; требуется восстановление P2P")
+                 }
+                 val done = doneKbRef.get()
+-                if (done != lastBytes) {
++                val fileLen = target.length()
++                // Растущий файл тоже признак жизни: callback прогресса может приходить
++                // реже, чем данные пишутся на диск.
++                if (done != lastBytes || fileLen != lastFileLen) {
+                     lastBytes = done
++                    lastFileLen = fileLen
+                     lastChangeAt = System.currentTimeMillis()
+                 }
++                val nowMs = System.currentTimeMillis()
++                if (nowMs - lastReportAt >= 10_000L) {
++                    val kbPerSec = (fileLen - lastReportLen) / 1024L * 1000L / (nowMs - lastReportAt)
++                    trace(
++                        "BYTIME",
++                        "Загрузка идёт: файл=${fileLen / 1024} КБ; callback=$done из ${totalKbRef.get()} КБ; ~$kbPerSec КБ/с"
++                    )
++                    lastReportAt = nowMs
++                    lastReportLen = fileLen
++                }
+                 if (System.currentTimeMillis() - lastChangeAt > 120_000L) {
+                     throw SdkException("Нет данных от регистратора более 2 минут (SDK ${lastError()})")
+                 }
+diff --git a/docs/P2P_ROOT_CAUSE_2026-12-01.md b/docs/P2P_ROOT_CAUSE_2026-12-01.md
+new file mode 100644
+index 0000000..0ce9671
+--- /dev/null
++++ b/docs/P2P_ROOT_CAUSE_2026-12-01.md
+@@ -0,0 +1,52 @@
++# P2P: разбор логов 25.11–30.11 и исправления (2026-12-01)
++
++## Главный вывод
++Загрузки через P2P-туннель **работали**. В логах 28.11 по второму realm (канал данных NetSDK)
++пришло 868 КБ, 11,4 МБ и 16,9 МБ (≈130–200 КБ/с), после чего туннель закрывал **собственный
++watchdog** (`device stopped consuming our data (unacked=168…830 for >20s)`, 18 срабатываний).
++Закрытие туннеля = RST для NetSDK → «Связь потеряна» → задача падает; затем немедленный
++повторный handshake упирается в `authentication failed` / `device not found`
++(NVR несколько минут не принимает новую P2P-сессию после аварийного разрыва).
++
++«0% в callback» в логах — артефакт: прогресс писался только при смене 10%-ступени,
++а 17 МБ от 15-минутного интервала это ≈3%.
++
++## Почему watchdog ошибался
++Счётчик `PeerRecv` устройства обновляется лениво: при потоке данных к нам он отставал на
++168–830 байт, хотя устройство явно получало наши запросы (в сессии 10:25 оно ответило на
++NetSDK login, и всё равно watchdog закрыл туннель через 24 с). Правило «outbound не растёт
++20 с → туннель мёртв» без учёта входящего трафика ложно срабатывало на живых туннелях.
++
++## Что изменено
++| Файл | Изменение |
++|---|---|
++| `tunnel/tunnel.go` | outbound-stall закрывает туннель только если устройство ещё и молчит (нет payload 30 с и нет пакетов 20 с); иначе строка в трассе раз в минуту |
++| `tunnel/tunnel.go` | неизвестные (command) тела пакетов теперь ACK-аются и логируются (hex первых 32 байт, pid/lmid/rmid) |
++| `tunnel/tunnel.go` | счётчики входящего порядка пакетов в строке `ptcp counters`: `lmid_gaps`, `lmid_stale`, `payload_stale` (+ первые 10 «stale arrival» с pid/lmid/типом). Reader отдаёт payload в TCP-поток в порядке прихода, без буфера переупорядочивания: это показывает, бывают ли потери/перестановки на реальной линии |
++| `ptcp/session.go` | RMID не откатывается назад при повторной/запоздавшей отправке устройства |
++| `dh/sync.go`, `dh/handshake.go` | ожидание PTCP SYNC пропускает посторонние датаграммы (дубль NAT-info, пустой ACK) и повторяет SYNC; убран слепой `Read()` из b647f0c |
++| `NetSdk.kt` | перебор stream 0/1/2 прекращается на `0x80000181`; лог хода загрузки раз в 10 с (КБ, КБ/с); рост файла считается признаком жизни |
++| `AppViewModel.kt` | на `0x80000181` — повторный NetSDK login поверх **живого** туннеля (до 2 раз), без сноса P2P |
++| `build.yml` | CI теперь запускает тесты вложенного модуля `dahua-p2p` (`./...` из `p2pbridge` в него не заходит, поэтому они ни разу не выполнялись) |
++
++## Почему откатил b647f0c
++`UDPClient.Recv` уже отбрасывает датаграммы с чужого адреса (`sameUDPAddr`), поэтому «ответ
++главного сервера, принятый за NAT-info» невозможен. Зато блокирующий `Read()` ответа на
++`relay-channel` ждёт до 20 с, если сервер ничего не присылает, и ломал бы каждый handshake.
++Настоящая причина `invalid PTCP magic` (1 раз за 17 попыток 05:20) — посторонняя датаграмма
++перед SYNC-ответом; это закрыто `awaitPTCPSync`.
++
++## Что НЕ доказано (проверять на железе)
++1. Причина `0x80000181` на FindFile/DownloadByTimeEx в сессии 30.11 05:05 (второго TCP-подключения
++   от NetSDK не было; устройство повторяло command-пакет с интервалами 0.5/1/2/4/8/16 с, т.е.
++   не получало ACK). ACK неизвестных тел — рабочая гипотеза, не подтверждённый факт.
++2. Что мягкий повторный login поверх того же туннеля лечит `0x181`. Если нет — в логе будет
++   `P2P/SOFT-RELOGIN` и повторная `0x181`, туннель при этом останется жив.
++3. Формат command-пакета: в трассе будет `reader: command body #N … first=<hex>`.
++
++## Протокол проверки
++1. Подключиться по P2P, поиск архива, скачать интервал ≥10 мин.
++2. Не нажимать «переподключить», не выходить из приложения до конца.
++3. В строках `ptcp counters` смотреть `payload_stale`: если он растёт, нужен буфер переупорядочивания (потери/перестановки портят TCP-поток NetSDK на длинных загрузках); если 0 — не нужен.
++4. Выгрузить журнал. Искать: `Загрузка идёт: … КБ/с`, `outbound lag but device alive`,
++   отсутствие `device stopped consuming … went silent`, `reader: command body`.
+diff --git a/p2pbridge/dahua-p2p/dh/handshake.go b/p2pbridge/dahua-p2p/dh/handshake.go
+index bbe3e8a..af53b42 100644
+--- a/p2pbridge/dahua-p2p/dh/handshake.go
++++ b/p2pbridge/dahua-p2p/dh/handshake.go
+@@ -1,7 +1,6 @@
+ package dh
+ 
+ import (
+-	"errors"
+ 	"fmt"
+ 	"net"
+ 	"strconv"
+@@ -355,18 +354,6 @@ func Handshake(opts HandshakeOptions) (result *HandshakeResult, err error) {
+ 	if err = p2pClient.Request(fmt.Sprintf("/device/%s/relay-channel", opts.Serial), relayChannelBody); err != nil {
+ 		return nil, fmt.Errorf("failed to request relay channel: %w", err)
+ 	}
+-	// The relay-channel request uses this same UDP socket. Consume its main-server
+-	// response before switching the socket to the relay agent; otherwise that
+-	// queued datagram can be mistaken for the agent's NAT-info packet and shift
+-	// the PTCP handshake by one packet (ending in "invalid PTCP magic").
+-	relayChannelResp, readErr := p2pClient.Read()
+-	if readErr != nil {
+-		return nil, fmt.Errorf("failed to read relay channel response: %w", readErr)
+-	}
+-	if relayChannelResp.Code >= 400 {
+-		return nil, fmt.Errorf("relay channel rejected: %s", relayChannelResp.Status)
+-	}
+-
+ 	// Step 9: Connect to agent for PTCP session
+ 	opts.trace("step 10: connecting to agent %s for PTCP", agentAddr)
+ 	if err = p2pClient.Connect(agentHost, agentPort); err != nil {
+@@ -390,16 +377,11 @@ func Handshake(opts HandshakeOptions) (result *HandshakeResult, err error) {
+ 		return nil, fmt.Errorf("failed to send PTCP sync to agent: %w", err)
+ 	}
+ 
+-	// Read SYNC response
+-	syncResp, err := p2pClient.ReadRaw(opts.Timeout)
++	// Read SYNC response, skipping any other datagram the agent sent first.
++	syncRespPacket, err := awaitPTCPSync(p2pClient, syncPacket.Serialize(), opts.Timeout, opts.trace)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to read PTCP sync response from agent: %w", err)
+ 	}
+-
+-	syncRespPacket, err := ptcp.ParsePacket(syncResp)
+-	if err != nil {
+-		return nil, fmt.Errorf("failed to parse PTCP sync response: %w", err)
+-	}
+ 	agentSession.Recv(syncRespPacket)
+ 
+ 	opts.trace("PTCP session established with agent")
+@@ -572,22 +554,13 @@ func performDirectHandshake(client *UDPClient, cid []byte, devicePubAddr, device
+ 		return nil, fmt.Errorf("failed to send PTCP sync: %w", err)
+ 	}
+ 
+-	// Read SYNC response
+-	syncResp, err := client.ReadRaw(opts.Timeout)
++	// Read SYNC response, skipping any other datagram the device sent first.
++	packet, err := awaitPTCPSync(client, syncPacket.Serialize(), opts.Timeout, opts.trace)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to read PTCP sync response: %w", err)
+ 	}
+-
+-	packet, err := ptcp.ParsePacket(syncResp)
+-	if err != nil {
+-		return nil, fmt.Errorf("failed to parse PTCP sync response: %w", err)
+-	}
+ 	session.Recv(packet)
+ 
+-	if packet.Body.Type != ptcp.BodyTypeSync {
+-		return nil, errors.New("expected SYNC response")
+-	}
+-
+ 	// Send authentication with sign (command 0x19)
+ 	authCmd := []byte{0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+ 	authCmd = append(authCmd, sign...)
+diff --git a/p2pbridge/dahua-p2p/dh/sync.go b/p2pbridge/dahua-p2p/dh/sync.go
+new file mode 100644
+index 0000000..b410314
+--- /dev/null
++++ b/p2pbridge/dahua-p2p/dh/sync.go
+@@ -0,0 +1,99 @@
++package dh
++
++import (
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"net"
++	"time"
++
++	"github.com/blackjid/dahua-p2p/ptcp"
++)
++
++// syncResendInterval is how often the unanswered SYNC is retransmitted while
++// waiting for the peer's SYNC response.
++const syncResendInterval = 2 * time.Second
++
++// awaitPTCPSync waits for the peer's PTCP SYNC response on client.
++//
++// The agent (and the device) can put other datagrams in front of the SYNC
++// response: a second copy of the NAT-info packet, or an empty ACK. The old
++// code took the very next datagram and failed the whole handshake with
++// "invalid PTCP magic" when it was not the SYNC (hardware log 2026-11-30
++// 05:20). Datagrams that are not a PTCP SYNC are skipped and traced instead;
++// client.Recv already discards anything not sent by the peer's address.
++//
++// The SYNC itself is retransmitted (same bytes, so no session counters move)
++// every syncResendInterval, since a lost UDP datagram otherwise costs the
++// full timeout.
++func awaitPTCPSync(client *UDPClient, syncPacket []byte, timeout time.Duration, trace func(string, ...any)) (*ptcp.Packet, error) {
++	if trace == nil {
++		trace = func(string, ...any) {}
++	}
++	deadline := time.Now().Add(timeout)
++	var skipped int
++	var lastSkip error
++	for {
++		remaining := time.Until(deadline)
++		if remaining <= 0 {
++			break
++		}
++		wait := syncResendInterval
++		if remaining < wait {
++			wait = remaining
++		}
++		data, err := client.ReadRaw(wait)
++		if err != nil {
++			var ne net.Error
++			if errors.As(err, &ne) && ne.Timeout() {
++				if time.Until(deadline) > 0 {
++					if sendErr := client.Send(syncPacket); sendErr != nil {
++						return nil, fmt.Errorf("failed to resend PTCP sync: %w", sendErr)
++					}
++				}
++				continue
++			}
++			return nil, err
++		}
++		pkt, perr := ptcp.ParsePacket(data)
++		if perr != nil {
++			skipped++
++			lastSkip = perr
++			trace("PTCP sync wait: skipping non-PTCP datagram len=%d err=%v first=%s", len(data), perr, firstHex(data, 24))
++			continue
++		}
++		if pkt.Body.Type != ptcp.BodyTypeSync {
++			skipped++
++			lastSkip = fmt.Errorf("body type %d is not SYNC", int(pkt.Body.Type))
++			trace("PTCP sync wait: skipping PTCP packet with body type=%d len=%d", int(pkt.Body.Type), len(data))
++			continue
++		}
++		if skipped > 0 {
++			trace("PTCP sync wait: got SYNC after skipping %d datagram(s)", skipped)
++		}
++		return pkt, nil
++	}
++	if lastSkip != nil {
++		return nil, fmt.Errorf("no PTCP SYNC response within %s (skipped %d other datagram(s), last: %v): %w",
++			timeout, skipped, lastSkip, errSyncTimeout)
++	}
++	return nil, fmt.Errorf("no PTCP SYNC response within %s: %w", timeout, errSyncTimeout)
++}
++
++// errSyncTimeout marks a SYNC wait that ran out of time; it satisfies
++// net.Error with Timeout() == true so the caller's retry logic treats it like
++// any other UDP timeout.
++var errSyncTimeout error = syncTimeoutError{}
++
++type syncTimeoutError struct{}
++
++func (syncTimeoutError) Error() string   { return "timeout waiting for PTCP SYNC" }
++func (syncTimeoutError) Timeout() bool   { return true }
++func (syncTimeoutError) Temporary() bool { return true }
++
++func firstHex(b []byte, n int) string {
++	if len(b) > n {
++		b = b[:n]
++	}
++	return hex.EncodeToString(b)
++}
+diff --git a/p2pbridge/dahua-p2p/dh/sync_test.go b/p2pbridge/dahua-p2p/dh/sync_test.go
+new file mode 100644
+index 0000000..0115f03
+--- /dev/null
++++ b/p2pbridge/dahua-p2p/dh/sync_test.go
+@@ -0,0 +1,107 @@
++package dh
++
++import (
++	"errors"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/blackjid/dahua-p2p/ptcp"
++)
++
++// pair returns a client whose remote is a fake agent socket, plus that socket.
++func pair(t *testing.T) (*UDPClient, *UDPClient) {
++	t.Helper()
++	client, err := NewUDPClient(2 * time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	agent, err := NewUDPClient(2 * time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { client.Close(); agent.Close() })
++	if err := client.Connect("127.0.0.1", agent.LocalPort()); err != nil {
++		t.Fatal(err)
++	}
++	if err := agent.Connect("127.0.0.1", client.LocalPort()); err != nil {
++		t.Fatal(err)
++	}
++	return client, agent
++}
++
++func syncBytes() []byte {
++	return ptcp.NewSession().Send(ptcp.NewSyncBody()).Serialize()
++}
++
++// Regression for "invalid PTCP magic": the agent sends a second non-PTCP
++// datagram (NAT info) before the SYNC response.
++func TestAwaitPTCPSyncSkipsLeadingGarbage(t *testing.T) {
++	client, agent := pair(t)
++	go func() {
++		_, _ = agent.ReadRaw(time.Second) // our SYNC
++		_ = agent.Send([]byte("<body><Nat>duplicate NAT info</Nat></body>"))
++		_ = agent.Send([]byte{0x00, 0x01, 0x02})
++		_ = agent.Send(ptcp.NewSession().Send(ptcp.NewEmptyBody()).Serialize())
++		_ = agent.Send(syncBytes())
++	}()
++
++	var traced int
++	pkt, err := awaitPTCPSync(client, syncBytes(), 5*time.Second, func(string, ...any) { traced++ })
++	if err != nil {
++		t.Fatalf("awaitPTCPSync: %v", err)
++	}
++	if pkt.Body.Type != ptcp.BodyTypeSync {
++		t.Fatalf("body type = %d, want SYNC", int(pkt.Body.Type))
++	}
++	if traced < 3 {
++		t.Fatalf("expected skipped datagrams to be traced, got %d trace lines", traced)
++	}
++}
++
++// A lost first SYNC is retransmitted instead of costing the full timeout.
++func TestAwaitPTCPSyncResendsLostSync(t *testing.T) {
++	client, agent := pair(t)
++	got := make(chan int, 1)
++	go func() {
++		// Ignore the first SYNC, answer the retransmission.
++		_, _ = agent.ReadRaw(time.Second)
++		if _, err := agent.ReadRaw(syncResendInterval + time.Second); err != nil {
++			got <- 0
++			return
++		}
++		got <- 1
++		_ = agent.Send(syncBytes())
++	}()
++
++	start := time.Now()
++	if _, err := awaitPTCPSync(client, syncBytes(), 8*time.Second, nil); err != nil {
++		t.Fatalf("awaitPTCPSync: %v", err)
++	}
++	if <-got != 1 {
++		t.Fatal("SYNC was never retransmitted")
++	}
++	if time.Since(start) > 6*time.Second {
++		t.Fatalf("took %s; should complete shortly after the first resend", time.Since(start))
++	}
++}
++
++// With only garbage the wait ends in a timeout-flavoured error, so the
++// existing UDP-timeout retry logic still applies.
++func TestAwaitPTCPSyncTimesOut(t *testing.T) {
++	client, agent := pair(t)
++	go func() {
++		for i := 0; i < 3; i++ {
++			_ = agent.Send([]byte("not ptcp"))
++			time.Sleep(100 * time.Millisecond)
++		}
++	}()
++	_, err := awaitPTCPSync(client, syncBytes(), 700*time.Millisecond, nil)
++	if err == nil {
++		t.Fatal("expected a timeout")
++	}
++	var ne net.Error
++	if !errors.As(err, &ne) || !ne.Timeout() {
++		t.Fatalf("error %v is not a timeout net.Error", err)
++	}
++}
+diff --git a/p2pbridge/dahua-p2p/ptcp/session.go b/p2pbridge/dahua-p2p/ptcp/session.go
+index 0cf9ee7..c6000b4 100644
+--- a/p2pbridge/dahua-p2p/ptcp/session.go
++++ b/p2pbridge/dahua-p2p/ptcp/session.go
+@@ -32,6 +32,10 @@ type Stats struct {
+ 	PeerRMID uint32 // last message of ours the device acknowledged
+ }
+ 
++// staleLMIDWindow is how far behind the newest received LMID a packet may be
++// and still be treated as a retransmission/reordering rather than a restart.
++const staleLMIDWindow = 1 << 16
++
+ // delta subtracts two wrapping uint32 counters as a signed value, so a
+ // counter that has run slightly ahead reads as a small negative number
+ // rather than ~4 billion.
+@@ -110,7 +114,16 @@ func (s *Session) Recv(packet *Packet) *Packet {
+ 	defer s.mu.Unlock()
+ 
+ 	s.recv += uint32(packet.Body.Len())
+-	s.rmid = packet.Header.LMID
++
++	// rmid is "the newest message of the peer's that we have received" and is
++	// echoed in the RMID field of everything we send. A retransmitted or late
++	// older packet must not move it backwards: the device would read that as
++	// us un-acknowledging newer messages. Only small backward steps are
++	// ignored; a large jump either way is taken as-is so an unexpected
++	// numbering scheme cannot freeze the field.
++	if d := delta(packet.Header.LMID, s.rmid); d >= 0 || d <= -staleLMIDWindow {
++		s.rmid = packet.Header.LMID
++	}
+ 
+ 	s.peerSent = packet.Header.Sent
+ 	s.peerRecv = packet.Header.Recv
+diff --git a/p2pbridge/dahua-p2p/ptcp/session_test.go b/p2pbridge/dahua-p2p/ptcp/session_test.go
+new file mode 100644
+index 0000000..b0990f0
+--- /dev/null
++++ b/p2pbridge/dahua-p2p/ptcp/session_test.go
+@@ -0,0 +1,51 @@
++package ptcp
++
++import "testing"
++
++func recvLMID(s *Session, lmid uint32, body *Body) {
++	s.Recv(NewPacket(&Header{LMID: lmid}, body))
++}
++
++// A retransmitted older packet must not rewind the RMID we echo to the device.
++func TestRecvDoesNotRewindRMIDOnRetransmit(t *testing.T) {
++	s := NewSession()
++	recvLMID(s, 10, NewEmptyBody())
++	recvLMID(s, 11, NewHeartbeatBody())
++	recvLMID(s, 7, NewCommandBody([]byte{0x1c, 0, 0, 0})) // late/retransmitted
++
++	p := s.Send(NewEmptyBody())
++	if p.Header.RMID != 11 {
++		t.Fatalf("RMID = %d after an old packet, want 11", p.Header.RMID)
++	}
++}
++
++// RMID follows the device forward, including across uint32 wraparound.
++func TestRecvAdvancesRMIDAcrossWrap(t *testing.T) {
++	s := NewSession()
++	recvLMID(s, 0xFFFFFFFE, NewEmptyBody())
++	recvLMID(s, 0xFFFFFFFF, NewEmptyBody())
++	recvLMID(s, 0, NewEmptyBody())
++	if got := s.Send(NewEmptyBody()).Header.RMID; got != 0 {
++		t.Fatalf("RMID = %d after wrap, want 0", got)
++	}
++}
++
++// A large jump (device restarted its numbering, or an unexpected initial
++// value) is accepted rather than freezing the field.
++func TestRecvAcceptsLargeJumps(t *testing.T) {
++	s := NewSession()
++	recvLMID(s, 5, NewEmptyBody())
++	recvLMID(s, 0x90000000, NewEmptyBody())
++	if got := s.Send(NewEmptyBody()).Header.RMID; got != 0x90000000 {
++		t.Fatalf("RMID = %#x, want 0x90000000", got)
++	}
++}
++
++// Byte accounting is unchanged: every received body counts.
++func TestRecvCountsBodyBytes(t *testing.T) {
++	s := NewSession()
++	recvLMID(s, 1, NewHeartbeatBody()) // 12 bytes
++	if got := s.Stats().Recv; got != 12 {
++		t.Fatalf("Recv = %d, want 12", got)
++	}
++}
+diff --git a/p2pbridge/dahua-p2p/tunnel/stall_test.go b/p2pbridge/dahua-p2p/tunnel/stall_test.go
+index 12bc6c2..994d7f1 100644
+--- a/p2pbridge/dahua-p2p/tunnel/stall_test.go
++++ b/p2pbridge/dahua-p2p/tunnel/stall_test.go
+@@ -88,7 +88,6 @@ func TestOutboundStalledClearsWhenFullyAcked(t *testing.T) {
+ 	}
+ }
+ 
+-
+ // Control-only ACK traffic may advance the peer's message ID while its byte
+ // counter remains unchanged. This must not trigger the 20s payload-stall
+ // watchdog for a small outstanding control window.
+@@ -119,3 +118,87 @@ func TestOutboundStalledStillFiresForLargeUnackedPayload(t *testing.T) {
+ 		t.Fatal("large unacknowledged payload window was incorrectly kept alive by message ACKs")
+ 	}
+ }
++
++// Hardware log 2026-11-28: the device streamed 11-17 MB to us while its Recv
++// counter lagged by a few hundred bytes for >20s. That must not close the
++// tunnel.
++func TestStallNotFatalWhileInboundPayloadFlows(t *testing.T) {
++	tn := newStallTunnel()
++	tn.lastPayloadNano.Store(time.Now().Add(-2 * time.Second).UnixNano())
++	tn.lastAckTime = time.Now().Add(-time.Second)
++	if tn.stallIsFatal() {
++		t.Fatal("tunnel with fresh inbound payload was treated as dead")
++	}
++}
++
++// An idle but chatty device (answering heartbeats, no payload) is alive too.
++func TestStallNotFatalWhileDeviceStillSendsPackets(t *testing.T) {
++	tn := newStallTunnel()
++	tn.lastPayloadNano.Store(time.Now().Add(-5 * time.Minute).UnixNano())
++	tn.lastAckTime = time.Now().Add(-3 * time.Second)
++	if tn.stallIsFatal() {
++		t.Fatal("tunnel whose device is still sending packets was treated as dead")
++	}
++}
++
++// Stalled outbound AND a silent device is the genuine dead-tunnel case.
++func TestStallFatalWhenDeviceSilent(t *testing.T) {
++	tn := newStallTunnel()
++	tn.lastPayloadNano.Store(time.Now().Add(-5 * time.Minute).UnixNano())
++	tn.lastAckTime = time.Now().Add(-outboundStallSilence - 5*time.Second)
++	if !tn.stallIsFatal() {
++		t.Fatal("silent device with stalled outbound data was not treated as dead")
++	}
++}
++
++// A tunnel that never heard anything is silent by definition.
++func TestStallFatalWhenNothingEverReceived(t *testing.T) {
++	tn := newStallTunnel()
++	if !tn.stallIsFatal() {
++		t.Fatal("tunnel that never received a packet was not treated as dead")
++	}
++}
++
++func inboundPacket(lmid uint32, body *ptcp.Body) *ptcp.Packet {
++	return ptcp.NewPacket(&ptcp.Header{LMID: lmid, PID: 0xFFFF - lmid}, body)
++}
++
++// Strictly consecutive LMIDs are the healthy case: nothing is counted.
++func TestInboundLMIDAccountingHealthy(t *testing.T) {
++	tn := newStallTunnel()
++	tn.trace = nopLog
++	for i := uint32(10); i < 20; i++ {
++		tn.noteInboundLMID(inboundPacket(i, ptcp.NewEmptyBody()))
++	}
++	if tn.lmidGaps.Load() != 0 || tn.lmidStale.Load() != 0 {
++		t.Fatalf("gaps=%d stale=%d, want 0/0", tn.lmidGaps.Load(), tn.lmidStale.Load())
++	}
++}
++
++// A skipped message is a gap; a late/repeated one is stale, and stale payload
++// is counted separately because it can corrupt the TCP byte stream.
++func TestInboundLMIDAccountingGapAndStale(t *testing.T) {
++	tn := newStallTunnel()
++	tn.trace = nopLog
++	tn.noteInboundLMID(inboundPacket(1, ptcp.NewEmptyBody()))
++	tn.noteInboundLMID(inboundPacket(4, ptcp.NewEmptyBody())) // 2 and 3 missing
++	if got := tn.lmidGaps.Load(); got != 2 {
++		t.Fatalf("gaps = %d, want 2", got)
++	}
++	tn.noteInboundLMID(inboundPacket(3, ptcp.NewPayloadBody(1, []byte("late"))))     // late payload
++	tn.noteInboundLMID(inboundPacket(4, ptcp.NewCommandBody([]byte{0x1c, 0, 0, 0}))) // repeat
++	if tn.lmidStale.Load() != 2 || tn.payloadStale.Load() != 1 {
++		t.Fatalf("stale=%d payloadStale=%d, want 2/1", tn.lmidStale.Load(), tn.payloadStale.Load())
++	}
++}
++
++// LMID wraparound must not look like a huge gap or a stale packet.
++func TestInboundLMIDAccountingWraparound(t *testing.T) {
++	tn := newStallTunnel()
++	tn.trace = nopLog
++	tn.noteInboundLMID(inboundPacket(0xFFFFFFFF, ptcp.NewEmptyBody()))
++	tn.noteInboundLMID(inboundPacket(0, ptcp.NewEmptyBody()))
++	if tn.lmidGaps.Load() != 0 || tn.lmidStale.Load() != 0 {
++		t.Fatalf("wraparound miscounted: gaps=%d stale=%d", tn.lmidGaps.Load(), tn.lmidStale.Load())
++	}
++}
+diff --git a/p2pbridge/dahua-p2p/tunnel/tunnel.go b/p2pbridge/dahua-p2p/tunnel/tunnel.go
+index 4bf5641..5ea13a2 100644
+--- a/p2pbridge/dahua-p2p/tunnel/tunnel.go
++++ b/p2pbridge/dahua-p2p/tunnel/tunnel.go
+@@ -2,12 +2,14 @@
+ package tunnel
+ 
+ import (
++	"encoding/hex"
+ 	"errors"
+ 	"io"
+ 	"math/rand"
+ 	"net"
+ 	"os"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/blackjid/dahua-p2p/dh"
+@@ -92,6 +94,28 @@ type Tunnel struct {
+ 	lastDrainRMID uint32
+ 	lastDrainTime time.Time
+ 
++	// lastPayloadNano is the wall-clock time (UnixNano) of the last inbound
++	// payload packet. A device that is streaming data to us has demonstrably
++	// not died, whatever its (lazily updated) Recv counter says.
++	lastPayloadNano atomic.Int64
++	// lastStallLogNano rate-limits the "outbound lag but device alive" trace.
++	lastStallLogNano atomic.Int64
++	// unknownBodies counts post-handshake packets of an unrecognised type;
++	// only the first few are dumped to the trace.
++	unknownBodies atomic.Int64
++
++	// Inbound ordering diagnostics (reader goroutine writes, reportLoss reads).
++	// The reader hands payload to the realm in arrival order and has no
++	// reorder buffer, so a lost packet that is later retransmitted would put
++	// bytes into the TCP stream out of order. These counters show whether that
++	// ever happens on real hardware before anyone builds a reorder buffer.
++	haveLMID     bool
++	lastLMID     uint32
++	lmidGaps     atomic.Int64 // messages skipped over (lost, or numbering is not +1)
++	lmidStale    atomic.Int64 // arrivals not newer than the last one (retransmit/reorder)
++	staleLogged  atomic.Int64
++	payloadStale atomic.Int64 // stale arrivals that carried payload: the dangerous kind
++
+ 	// ACK coalescing: batch multiple received packets into a single ACK.
+ 	// ackMu also guards consecutiveSendErrs, which only flushACK touches.
+ 	ackPending          bool
+@@ -198,9 +222,10 @@ func (t *Tunnel) reportLoss() {
+ 				continue
+ 			}
+ 			st := t.session.Stats()
+-			t.trace("ptcp counters sent=%d peer_recv=%d out_unacked=%d lmid=%d peer_rmid=%d out_msgs=%d recv=%d peer_sent=%d in_skew=%d realms=%d",
++			t.trace("ptcp counters sent=%d peer_recv=%d out_unacked=%d lmid=%d peer_rmid=%d out_msgs=%d recv=%d peer_sent=%d in_skew=%d realms=%d lmid_gaps=%d lmid_stale=%d payload_stale=%d",
+ 				st.Sent, st.PeerRecv, st.OutBytes(), st.LMID, st.PeerRMID, st.OutMsgs(),
+-				st.Recv, st.PeerSent, st.InBytes(), t.ActiveRealms())
++				st.Recv, st.PeerSent, st.InBytes(), t.ActiveRealms(),
++				t.lmidGaps.Load(), t.lmidStale.Load(), t.payloadStale.Load())
+ 		}
+ 	}
+ }
+@@ -447,11 +472,23 @@ func (t *Tunnel) startHeartbeat() {
+ }
+ 
+ // outboundStallTimeout is how long the device may go without consuming any of
+-// our bytes before the tunnel is considered dead. Heartbeats are sent every
+-// 5s and each advances the device's Recv by 12, so a healthy tunnel never
+-// stalls for more than one round; four rounds is unambiguous.
++// our bytes before the tunnel is *suspected* dead. Heartbeats are sent every
++// 5s and each advances the device's Recv by 12.
+ const outboundStallTimeout = 20 * time.Second
+ 
++// outboundStallSilence is how long the device must additionally have been
++// completely silent (no packet of any kind) before an outbound stall is acted
++// on. Hardware logs of 2026-11-28 showed the Recv counter lagging by only
++// 168-830 bytes for >20s while the device was streaming 11-17 MB to us over
++// the same tunnel (and, in one case, had just answered our NetSDK login). The
++// old rule closed those working tunnels, which reset the NetSDK TCP
++// connection and left the NVR's P2P stack refusing new sessions for minutes.
++const outboundStallSilence = 20 * time.Second
++
++// outboundStallInboundPayloadGrace is how recently inbound payload must have
++// arrived for the tunnel to be considered demonstrably alive.
++const outboundStallInboundPayloadGrace = 30 * time.Second
++
+ // outboundStalled reports whether the device has stopped consuming our data.
+ // This is the failure that precedes a tunnel refusing every BIND: it keeps
+ // answering with packets of its own, so inbound liveness stays true, while
+@@ -526,10 +563,53 @@ func (t *Tunnel) sendHeartbeat() {
+ 	// outstanding bytes the device ought to consume.
+ 	if t.outboundStalled() {
+ 		st := t.session.Stats()
+-		t.errorf("device stopped consuming our data (unacked=%d lmid=%d peer_rmid=%d out_msgs=%d for >%s), closing tunnel",
+-			st.OutBytes(), st.LMID, st.PeerRMID, st.OutMsgs(), outboundStallTimeout)
+-		t.Close()
++		if t.stallIsFatal() {
++			t.errorf("device stopped consuming our data and went silent (unacked=%d lmid=%d peer_rmid=%d out_msgs=%d for >%s), closing tunnel",
++				st.OutBytes(), st.LMID, st.PeerRMID, st.OutMsgs(), outboundStallTimeout)
++			t.Close()
++			return
++		}
++		// Device is still talking to us: keep the tunnel (and the NetSDK
++		// session riding on it). Log at most once a minute.
++		now := time.Now().UnixNano()
++		if last := t.lastStallLogNano.Load(); now-last > int64(time.Minute) && t.lastStallLogNano.CompareAndSwap(last, now) {
++			t.trace("outbound lag but device alive, NOT closing tunnel (unacked=%d lmid=%d peer_rmid=%d out_msgs=%d payload_age=%s silent_for=%s)",
++				st.OutBytes(), st.LMID, st.PeerRMID, st.OutMsgs(),
++				t.sincePayload().Round(time.Millisecond), t.sinceAnyPacket().Round(time.Millisecond))
++		}
++	}
++}
++
++// stallIsFatal decides whether an outbound stall (outboundStalled) justifies
++// closing the tunnel. It does only when the device is also silent: no payload
++// within outboundStallInboundPayloadGrace and no packet of any kind within
++// outboundStallSilence.
++func (t *Tunnel) stallIsFatal() bool {
++	if t.sincePayload() <= outboundStallInboundPayloadGrace {
++		return false
++	}
++	return t.sinceAnyPacket() > outboundStallSilence
++}
++
++// sincePayload is the time since the last inbound payload packet, or a very
++// large duration if none has arrived yet.
++func (t *Tunnel) sincePayload() time.Duration {
++	n := t.lastPayloadNano.Load()
++	if n == 0 {
++		return 24 * time.Hour
+ 	}
++	return time.Since(time.Unix(0, n))
++}
++
++// sinceAnyPacket is the time since the device last sent us anything.
++func (t *Tunnel) sinceAnyPacket() time.Duration {
++	t.lastAckTimeMu.Lock()
++	last := t.lastAckTime
++	t.lastAckTimeMu.Unlock()
++	if last.IsZero() {
++		return 24 * time.Hour
++	}
++	return time.Since(last)
+ }
+ 
+ // ackHeartbeat resets the missed heartbeat counter (called when any packet is received).
+@@ -556,6 +636,34 @@ func (t *Tunnel) IsResponsive(within time.Duration) bool {
+ 	return time.Since(last) < within
+ }
+ 
++// noteInboundLMID keeps the inbound ordering counters. Reader goroutine only.
++func (t *Tunnel) noteInboundLMID(packet *ptcp.Packet) {
++	lmid := packet.Header.LMID
++	if !t.haveLMID {
++		t.haveLMID = true
++		t.lastLMID = lmid
++		return
++	}
++	d := int32(lmid - t.lastLMID)
++	switch {
++	case d > 1:
++		t.lmidGaps.Add(int64(d - 1))
++		t.lastLMID = lmid
++	case d == 1:
++		t.lastLMID = lmid
++	default: // d <= 0: duplicate, retransmission or reordering
++		t.lmidStale.Add(1)
++		isPayload := packet.Body.Type == ptcp.BodyTypePayload
++		if isPayload {
++			t.payloadStale.Add(1)
++		}
++		if n := t.staleLogged.Add(1); n <= 10 {
++			t.trace("reader: stale arrival lmid=%d last=%d pid=0x%08X body_type=%d body_len=%d payload=%t",
++				lmid, t.lastLMID, packet.Header.PID, int(packet.Body.Type), packet.Body.Len(), isPayload)
++		}
++	}
++}
++
+ // reader reads packets from the device
+ func (t *Tunnel) reader() {
+ 	for {
+@@ -593,6 +701,7 @@ func (t *Tunnel) reader() {
+ 		}
+ 
+ 		t.ackHeartbeat()
++		t.noteInboundLMID(packet)
+ 		t.session.Recv(packet)
+ 
+ 		switch packet.Body.Type {
+@@ -645,6 +754,7 @@ func (t *Tunnel) reader() {
+ 			t.scheduleACK()
+ 
+ 		case ptcp.BodyTypePayload:
++			t.lastPayloadNano.Store(time.Now().UnixNano())
+ 			realm := packet.Body.Realm
+ 			t.realmsMu.RLock()
+ 			conn, ok := t.realms[realm]
+@@ -676,7 +786,22 @@ func (t *Tunnel) reader() {
+ 			t.scheduleACK()
+ 
+ 		default:
+-			t.trace("reader: unhandled body type=%d", int(packet.Body.Type))
++			// A command-type body (first byte not 0x00/0x10-0x13), e.g. the
++			// device's reply to the last handshake command. Hardware log
++			// 2026-11-30 showed these arriving again at 0.5, 1, 2, 4, 8 and
++			// 16 s: a retransmission backoff, because nothing here ever
++			// acknowledged them. Acknowledge like every other body type, and
++			// dump the first few so the format can be identified.
++			if n := t.unknownBodies.Add(1); n <= 8 {
++				raw := packet.Body.Command
++				if len(raw) > 32 {
++					raw = raw[:32]
++				}
++				t.trace("reader: command body #%d len=%d pid=0x%08X lmid=%d rmid=%d first=%s",
++					n, len(packet.Body.Command), packet.Header.PID, packet.Header.LMID,
++					packet.Header.RMID, hex.EncodeToString(raw))
++			}
++			t.scheduleACK()
+ 		}
+ 	}
+ }
+-- 
+2.43.0
+
