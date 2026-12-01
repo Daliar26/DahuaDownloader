@@ -455,6 +455,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * NET_ERROR_GET_INSTANCE (0x80000181) — NetSDK не смог получить служебный
+     * экземпляр на регистраторе; это не обрыв транспорта. Лог 2026-11-30 показал,
+     * что снос P2P в ответ на эту ошибку оставляет NVR на минуты в состоянии
+     * "authentication failed" / "device not found". Поэтому повторяем только
+     * NetSDK login поверх того же живого туннеля (новый TCP realm), туннель не трогаем.
+     */
+    private suspend fun softRelogin(staleHandle: Long) {
+        p2pReconnectMutex.withLock {
+            if (loginHandle != staleHandle) {
+                DiagnosticLog.write("INFO", "P2P/SOFT-RELOGIN", "loginHandle уже обновлён другим потоком; пропускаю")
+                return@withLock
+            }
+            if (!P2pBridge.isRunning()) {
+                // Туннель закрыт — это задача ensureP2pSession, а не мягкого повтора.
+                throw SdkException("P2P-туннель закрыт; мягкий повторный вход невозможен")
+            }
+            DiagnosticLog.write("WARN", "P2P/SOFT-RELOGIN", "Повторный NetSDK login без перезапуска P2P; старый handle=$staleHandle")
+            runCatching { NetSdk.logout(staleHandle) }
+            val info = NetSdk.login("127.0.0.1", 37778, user.trim(), p2pPassword)
+            loginHandle = info.handle
+            DiagnosticLog.write("INFO", "P2P/SOFT-RELOGIN", "Новый handle=${info.handle}; ${P2pBridge.health()}")
+        }
+    }
+
     // ------------------------------------------------------------------ поиск архива
 
     fun search() {
@@ -488,6 +513,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             )) {
                             DiagnosticLog.write("WARN", "SEARCH/RECOVERY", "FindFile transport/session failure on P2P handle=$handleUsed; reconnect-and-retry once: $code")
                             ensureP2pSession(forceReconnect = true, staleHandle = handleUsed)
+                            NetSdk.findRecordings(
+                                loginHandle, q.channel0, NetSdk.netTime(q.from), NetSdk.netTime(q.to), 500
+                            )
+                        } else if (p2pEnabled && code.contains("0x80000181", ignoreCase = true)) {
+                            DiagnosticLog.write("WARN", "SEARCH/RECOVERY", "FindFile NET_ERROR_GET_INSTANCE handle=$handleUsed; повтор через новый NetSDK login, туннель не трогаю")
+                            softRelogin(handleUsed)
                             NetSdk.findRecordings(
                                 loginHandle, q.channel0, NetSdk.netTime(q.from), NetSdk.netTime(q.to), 500
                             )
@@ -732,6 +763,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             }
                         }
                         var attempt = 0
+                        var softAttempt = 0
                         while (true) {
                             val handleUsed = loginHandle
                             try {
@@ -739,6 +771,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 break
                             } catch (e: SdkException) {
                                 val errorText = e.message.orEmpty()
+                                // 0x80000181: повторный вход NetSDK поверх живого туннеля, без сноса P2P.
+                                if (p2pEnabled && softAttempt < 2 &&
+                                    errorText.contains("0x80000181", ignoreCase = true)
+                                ) {
+                                    softAttempt++
+                                    DiagnosticLog.write(
+                                        "WARN", "DOWNLOAD/RECOVERY",
+                                        "NET_ERROR_GET_INSTANCE (soft $softAttempt/2, handle=$handleUsed): $errorText. " +
+                                            "Новый NetSDK login поверх того же P2P-туннеля."
+                                    )
+                                    delay(1500L * softAttempt)
+                                    softRelogin(handleUsed)
+                                    continue
+                                }
                                 val recoverableP2pFailure = p2pEnabled &&
                                     (errorText.contains("0x80000204", ignoreCase = true) ||
                                      errorText.contains("0x80000066", ignoreCase = true) ||
