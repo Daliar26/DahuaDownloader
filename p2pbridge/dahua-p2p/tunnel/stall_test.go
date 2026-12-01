@@ -88,7 +88,6 @@ func TestOutboundStalledClearsWhenFullyAcked(t *testing.T) {
 	}
 }
 
-
 // Control-only ACK traffic may advance the peer's message ID while its byte
 // counter remains unchanged. This must not trigger the 20s payload-stall
 // watchdog for a small outstanding control window.
@@ -117,5 +116,89 @@ func TestOutboundStalledStillFiresForLargeUnackedPayload(t *testing.T) {
 	tn.session.Recv(ptcp.NewPacket(&ptcp.Header{Recv: 0, RMID: 20}, ptcp.NewEmptyBody()))
 	if !tn.outboundStalled() {
 		t.Fatal("large unacknowledged payload window was incorrectly kept alive by message ACKs")
+	}
+}
+
+// Hardware log 2026-11-28: the device streamed 11-17 MB to us while its Recv
+// counter lagged by a few hundred bytes for >20s. That must not close the
+// tunnel.
+func TestStallNotFatalWhileInboundPayloadFlows(t *testing.T) {
+	tn := newStallTunnel()
+	tn.lastPayloadNano.Store(time.Now().Add(-2 * time.Second).UnixNano())
+	tn.lastAckTime = time.Now().Add(-time.Second)
+	if tn.stallIsFatal() {
+		t.Fatal("tunnel with fresh inbound payload was treated as dead")
+	}
+}
+
+// An idle but chatty device (answering heartbeats, no payload) is alive too.
+func TestStallNotFatalWhileDeviceStillSendsPackets(t *testing.T) {
+	tn := newStallTunnel()
+	tn.lastPayloadNano.Store(time.Now().Add(-5 * time.Minute).UnixNano())
+	tn.lastAckTime = time.Now().Add(-3 * time.Second)
+	if tn.stallIsFatal() {
+		t.Fatal("tunnel whose device is still sending packets was treated as dead")
+	}
+}
+
+// Stalled outbound AND a silent device is the genuine dead-tunnel case.
+func TestStallFatalWhenDeviceSilent(t *testing.T) {
+	tn := newStallTunnel()
+	tn.lastPayloadNano.Store(time.Now().Add(-5 * time.Minute).UnixNano())
+	tn.lastAckTime = time.Now().Add(-outboundStallSilence - 5*time.Second)
+	if !tn.stallIsFatal() {
+		t.Fatal("silent device with stalled outbound data was not treated as dead")
+	}
+}
+
+// A tunnel that never heard anything is silent by definition.
+func TestStallFatalWhenNothingEverReceived(t *testing.T) {
+	tn := newStallTunnel()
+	if !tn.stallIsFatal() {
+		t.Fatal("tunnel that never received a packet was not treated as dead")
+	}
+}
+
+func inboundPacket(lmid uint32, body *ptcp.Body) *ptcp.Packet {
+	return ptcp.NewPacket(&ptcp.Header{LMID: lmid, PID: 0xFFFF - lmid}, body)
+}
+
+// Strictly consecutive LMIDs are the healthy case: nothing is counted.
+func TestInboundLMIDAccountingHealthy(t *testing.T) {
+	tn := newStallTunnel()
+	tn.trace = nopLog
+	for i := uint32(10); i < 20; i++ {
+		tn.noteInboundLMID(inboundPacket(i, ptcp.NewEmptyBody()))
+	}
+	if tn.lmidGaps.Load() != 0 || tn.lmidStale.Load() != 0 {
+		t.Fatalf("gaps=%d stale=%d, want 0/0", tn.lmidGaps.Load(), tn.lmidStale.Load())
+	}
+}
+
+// A skipped message is a gap; a late/repeated one is stale, and stale payload
+// is counted separately because it can corrupt the TCP byte stream.
+func TestInboundLMIDAccountingGapAndStale(t *testing.T) {
+	tn := newStallTunnel()
+	tn.trace = nopLog
+	tn.noteInboundLMID(inboundPacket(1, ptcp.NewEmptyBody()))
+	tn.noteInboundLMID(inboundPacket(4, ptcp.NewEmptyBody())) // 2 and 3 missing
+	if got := tn.lmidGaps.Load(); got != 2 {
+		t.Fatalf("gaps = %d, want 2", got)
+	}
+	tn.noteInboundLMID(inboundPacket(3, ptcp.NewPayloadBody(1, []byte("late"))))     // late payload
+	tn.noteInboundLMID(inboundPacket(4, ptcp.NewCommandBody([]byte{0x1c, 0, 0, 0}))) // repeat
+	if tn.lmidStale.Load() != 2 || tn.payloadStale.Load() != 1 {
+		t.Fatalf("stale=%d payloadStale=%d, want 2/1", tn.lmidStale.Load(), tn.payloadStale.Load())
+	}
+}
+
+// LMID wraparound must not look like a huge gap or a stale packet.
+func TestInboundLMIDAccountingWraparound(t *testing.T) {
+	tn := newStallTunnel()
+	tn.trace = nopLog
+	tn.noteInboundLMID(inboundPacket(0xFFFFFFFF, ptcp.NewEmptyBody()))
+	tn.noteInboundLMID(inboundPacket(0, ptcp.NewEmptyBody()))
+	if tn.lmidGaps.Load() != 0 || tn.lmidStale.Load() != 0 {
+		t.Fatalf("wraparound miscounted: gaps=%d stale=%d", tn.lmidGaps.Load(), tn.lmidStale.Load())
 	}
 }

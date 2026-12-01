@@ -2,12 +2,14 @@
 package tunnel
 
 import (
+	"encoding/hex"
 	"errors"
 	"io"
 	"math/rand"
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/blackjid/dahua-p2p/dh"
@@ -91,6 +93,28 @@ type Tunnel struct {
 	lastDrain     uint32
 	lastDrainRMID uint32
 	lastDrainTime time.Time
+
+	// lastPayloadNano is the wall-clock time (UnixNano) of the last inbound
+	// payload packet. A device that is streaming data to us has demonstrably
+	// not died, whatever its (lazily updated) Recv counter says.
+	lastPayloadNano atomic.Int64
+	// lastStallLogNano rate-limits the "outbound lag but device alive" trace.
+	lastStallLogNano atomic.Int64
+	// unknownBodies counts post-handshake packets of an unrecognised type;
+	// only the first few are dumped to the trace.
+	unknownBodies atomic.Int64
+
+	// Inbound ordering diagnostics (reader goroutine writes, reportLoss reads).
+	// The reader hands payload to the realm in arrival order and has no
+	// reorder buffer, so a lost packet that is later retransmitted would put
+	// bytes into the TCP stream out of order. These counters show whether that
+	// ever happens on real hardware before anyone builds a reorder buffer.
+	haveLMID     bool
+	lastLMID     uint32
+	lmidGaps     atomic.Int64 // messages skipped over (lost, or numbering is not +1)
+	lmidStale    atomic.Int64 // arrivals not newer than the last one (retransmit/reorder)
+	staleLogged  atomic.Int64
+	payloadStale atomic.Int64 // stale arrivals that carried payload: the dangerous kind
 
 	// ACK coalescing: batch multiple received packets into a single ACK.
 	// ackMu also guards consecutiveSendErrs, which only flushACK touches.
@@ -198,9 +222,10 @@ func (t *Tunnel) reportLoss() {
 				continue
 			}
 			st := t.session.Stats()
-			t.trace("ptcp counters sent=%d peer_recv=%d out_unacked=%d lmid=%d peer_rmid=%d out_msgs=%d recv=%d peer_sent=%d in_skew=%d realms=%d",
+			t.trace("ptcp counters sent=%d peer_recv=%d out_unacked=%d lmid=%d peer_rmid=%d out_msgs=%d recv=%d peer_sent=%d in_skew=%d realms=%d lmid_gaps=%d lmid_stale=%d payload_stale=%d",
 				st.Sent, st.PeerRecv, st.OutBytes(), st.LMID, st.PeerRMID, st.OutMsgs(),
-				st.Recv, st.PeerSent, st.InBytes(), t.ActiveRealms())
+				st.Recv, st.PeerSent, st.InBytes(), t.ActiveRealms(),
+				t.lmidGaps.Load(), t.lmidStale.Load(), t.payloadStale.Load())
 		}
 	}
 }
@@ -447,10 +472,22 @@ func (t *Tunnel) startHeartbeat() {
 }
 
 // outboundStallTimeout is how long the device may go without consuming any of
-// our bytes before the tunnel is considered dead. Heartbeats are sent every
-// 5s and each advances the device's Recv by 12, so a healthy tunnel never
-// stalls for more than one round; four rounds is unambiguous.
+// our bytes before the tunnel is *suspected* dead. Heartbeats are sent every
+// 5s and each advances the device's Recv by 12.
 const outboundStallTimeout = 20 * time.Second
+
+// outboundStallSilence is how long the device must additionally have been
+// completely silent (no packet of any kind) before an outbound stall is acted
+// on. Hardware logs of 2026-11-28 showed the Recv counter lagging by only
+// 168-830 bytes for >20s while the device was streaming 11-17 MB to us over
+// the same tunnel (and, in one case, had just answered our NetSDK login). The
+// old rule closed those working tunnels, which reset the NetSDK TCP
+// connection and left the NVR's P2P stack refusing new sessions for minutes.
+const outboundStallSilence = 20 * time.Second
+
+// outboundStallInboundPayloadGrace is how recently inbound payload must have
+// arrived for the tunnel to be considered demonstrably alive.
+const outboundStallInboundPayloadGrace = 30 * time.Second
 
 // outboundStalled reports whether the device has stopped consuming our data.
 // This is the failure that precedes a tunnel refusing every BIND: it keeps
@@ -526,10 +563,53 @@ func (t *Tunnel) sendHeartbeat() {
 	// outstanding bytes the device ought to consume.
 	if t.outboundStalled() {
 		st := t.session.Stats()
-		t.errorf("device stopped consuming our data (unacked=%d lmid=%d peer_rmid=%d out_msgs=%d for >%s), closing tunnel",
-			st.OutBytes(), st.LMID, st.PeerRMID, st.OutMsgs(), outboundStallTimeout)
-		t.Close()
+		if t.stallIsFatal() {
+			t.errorf("device stopped consuming our data and went silent (unacked=%d lmid=%d peer_rmid=%d out_msgs=%d for >%s), closing tunnel",
+				st.OutBytes(), st.LMID, st.PeerRMID, st.OutMsgs(), outboundStallTimeout)
+			t.Close()
+			return
+		}
+		// Device is still talking to us: keep the tunnel (and the NetSDK
+		// session riding on it). Log at most once a minute.
+		now := time.Now().UnixNano()
+		if last := t.lastStallLogNano.Load(); now-last > int64(time.Minute) && t.lastStallLogNano.CompareAndSwap(last, now) {
+			t.trace("outbound lag but device alive, NOT closing tunnel (unacked=%d lmid=%d peer_rmid=%d out_msgs=%d payload_age=%s silent_for=%s)",
+				st.OutBytes(), st.LMID, st.PeerRMID, st.OutMsgs(),
+				t.sincePayload().Round(time.Millisecond), t.sinceAnyPacket().Round(time.Millisecond))
+		}
 	}
+}
+
+// stallIsFatal decides whether an outbound stall (outboundStalled) justifies
+// closing the tunnel. It does only when the device is also silent: no payload
+// within outboundStallInboundPayloadGrace and no packet of any kind within
+// outboundStallSilence.
+func (t *Tunnel) stallIsFatal() bool {
+	if t.sincePayload() <= outboundStallInboundPayloadGrace {
+		return false
+	}
+	return t.sinceAnyPacket() > outboundStallSilence
+}
+
+// sincePayload is the time since the last inbound payload packet, or a very
+// large duration if none has arrived yet.
+func (t *Tunnel) sincePayload() time.Duration {
+	n := t.lastPayloadNano.Load()
+	if n == 0 {
+		return 24 * time.Hour
+	}
+	return time.Since(time.Unix(0, n))
+}
+
+// sinceAnyPacket is the time since the device last sent us anything.
+func (t *Tunnel) sinceAnyPacket() time.Duration {
+	t.lastAckTimeMu.Lock()
+	last := t.lastAckTime
+	t.lastAckTimeMu.Unlock()
+	if last.IsZero() {
+		return 24 * time.Hour
+	}
+	return time.Since(last)
 }
 
 // ackHeartbeat resets the missed heartbeat counter (called when any packet is received).
@@ -554,6 +634,34 @@ func (t *Tunnel) IsResponsive(within time.Duration) bool {
 		return false
 	}
 	return time.Since(last) < within
+}
+
+// noteInboundLMID keeps the inbound ordering counters. Reader goroutine only.
+func (t *Tunnel) noteInboundLMID(packet *ptcp.Packet) {
+	lmid := packet.Header.LMID
+	if !t.haveLMID {
+		t.haveLMID = true
+		t.lastLMID = lmid
+		return
+	}
+	d := int32(lmid - t.lastLMID)
+	switch {
+	case d > 1:
+		t.lmidGaps.Add(int64(d - 1))
+		t.lastLMID = lmid
+	case d == 1:
+		t.lastLMID = lmid
+	default: // d <= 0: duplicate, retransmission or reordering
+		t.lmidStale.Add(1)
+		isPayload := packet.Body.Type == ptcp.BodyTypePayload
+		if isPayload {
+			t.payloadStale.Add(1)
+		}
+		if n := t.staleLogged.Add(1); n <= 10 {
+			t.trace("reader: stale arrival lmid=%d last=%d pid=0x%08X body_type=%d body_len=%d payload=%t",
+				lmid, t.lastLMID, packet.Header.PID, int(packet.Body.Type), packet.Body.Len(), isPayload)
+		}
+	}
 }
 
 // reader reads packets from the device
@@ -593,6 +701,7 @@ func (t *Tunnel) reader() {
 		}
 
 		t.ackHeartbeat()
+		t.noteInboundLMID(packet)
 		t.session.Recv(packet)
 
 		switch packet.Body.Type {
@@ -645,6 +754,7 @@ func (t *Tunnel) reader() {
 			t.scheduleACK()
 
 		case ptcp.BodyTypePayload:
+			t.lastPayloadNano.Store(time.Now().UnixNano())
 			realm := packet.Body.Realm
 			t.realmsMu.RLock()
 			conn, ok := t.realms[realm]
@@ -676,7 +786,15 @@ func (t *Tunnel) reader() {
 			t.scheduleACK()
 
 		default:
-			t.trace("reader: unhandled body type=%d", int(packet.Body.Type))
+			// Unknown command bodies must be acknowledged to stop retransmission backoff.
+			if n := t.unknownBodies.Add(1); n <= 8 {
+				raw := packet.Body.Command
+				if len(raw) > 32 { raw = raw[:32] }
+				t.trace("reader: command body #%d len=%d pid=0x%08X lmid=%d rmid=%d first=%s",
+					n, len(packet.Body.Command), packet.Header.PID, packet.Header.LMID,
+					packet.Header.RMID, hex.EncodeToString(raw))
+			}
+			t.scheduleACK()
 		}
 	}
 }

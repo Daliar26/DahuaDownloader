@@ -1,7 +1,6 @@
 package dh
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -390,15 +389,10 @@ func Handshake(opts HandshakeOptions) (result *HandshakeResult, err error) {
 		return nil, fmt.Errorf("failed to send PTCP sync to agent: %w", err)
 	}
 
-	// Read SYNC response
-	syncResp, err := p2pClient.ReadRaw(opts.Timeout)
+	// Read SYNC response, skipping unrelated relay datagrams.
+	syncRespPacket, err := awaitPTCPSync(p2pClient, syncPacket.Serialize(), opts.Timeout, opts.trace)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read PTCP sync response from agent: %w", err)
-	}
-
-	syncRespPacket, err := ptcp.ParsePacket(syncResp)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse PTCP sync response: %w", err)
 	}
 	agentSession.Recv(syncRespPacket)
 
@@ -572,21 +566,12 @@ func performDirectHandshake(client *UDPClient, cid []byte, devicePubAddr, device
 		return nil, fmt.Errorf("failed to send PTCP sync: %w", err)
 	}
 
-	// Read SYNC response
-	syncResp, err := client.ReadRaw(opts.Timeout)
+	// Read SYNC response, skipping unrelated device datagrams.
+	packet, err := awaitPTCPSync(client, syncPacket.Serialize(), opts.Timeout, opts.trace)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read PTCP sync response: %w", err)
 	}
-
-	packet, err := ptcp.ParsePacket(syncResp)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse PTCP sync response: %w", err)
-	}
 	session.Recv(packet)
-
-	if packet.Body.Type != ptcp.BodyTypeSync {
-		return nil, errors.New("expected SYNC response")
-	}
 
 	// Send authentication with sign (command 0x19)
 	authCmd := []byte{0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}

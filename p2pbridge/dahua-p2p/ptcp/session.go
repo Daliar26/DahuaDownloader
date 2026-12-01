@@ -32,6 +32,10 @@ type Stats struct {
 	PeerRMID uint32 // last message of ours the device acknowledged
 }
 
+// staleLMIDWindow is how far behind the newest received LMID a packet may be
+// and still be treated as a retransmission/reordering rather than a restart.
+const staleLMIDWindow = 1 << 16
+
 // delta subtracts two wrapping uint32 counters as a signed value, so a
 // counter that has run slightly ahead reads as a small negative number
 // rather than ~4 billion.
@@ -110,7 +114,16 @@ func (s *Session) Recv(packet *Packet) *Packet {
 	defer s.mu.Unlock()
 
 	s.recv += uint32(packet.Body.Len())
-	s.rmid = packet.Header.LMID
+
+	// rmid is "the newest message of the peer's that we have received" and is
+	// echoed in the RMID field of everything we send. A retransmitted or late
+	// older packet must not move it backwards: the device would read that as
+	// us un-acknowledging newer messages. Only small backward steps are
+	// ignored; a large jump either way is taken as-is so an unexpected
+	// numbering scheme cannot freeze the field.
+	if d := delta(packet.Header.LMID, s.rmid); d >= 0 || d <= -staleLMIDWindow {
+		s.rmid = packet.Header.LMID
+	}
 
 	s.peerSent = packet.Header.Sent
 	s.peerRecv = packet.Header.Recv
