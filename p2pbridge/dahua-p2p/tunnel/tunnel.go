@@ -789,7 +789,9 @@ func (t *Tunnel) reader() {
 			// Unknown command bodies must be acknowledged to stop retransmission backoff.
 			if n := t.unknownBodies.Add(1); n <= 8 {
 				raw := packet.Body.Command
-				if len(raw) > 32 { raw = raw[:32] }
+				if len(raw) > 32 {
+					raw = raw[:32]
+				}
 				t.trace("reader: command body #%d len=%d pid=0x%08X lmid=%d rmid=%d first=%s",
 					n, len(packet.Body.Command), packet.Header.PID, packet.Header.LMID,
 					packet.Header.RMID, hex.EncodeToString(raw))

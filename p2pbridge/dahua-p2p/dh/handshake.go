@@ -354,16 +354,10 @@ func Handshake(opts HandshakeOptions) (result *HandshakeResult, err error) {
 	if err = p2pClient.Request(fmt.Sprintf("/device/%s/relay-channel", opts.Serial), relayChannelBody); err != nil {
 		return nil, fmt.Errorf("failed to request relay channel: %w", err)
 	}
-	// The relay-channel request uses this same UDP socket. Consume its main-server
-	// response before switching the socket to the relay agent; otherwise that
-	// queued datagram can be mistaken for the agent's NAT-info packet and shift
-	// the PTCP handshake by one packet (ending in "invalid PTCP magic").
-	relayChannelResp, readErr := p2pClient.Read()
-	if readErr != nil {
-		return nil, fmt.Errorf("failed to read relay channel response: %w", readErr)
-	}
-	if relayChannelResp.Code >= 400 {
-		return nil, fmt.Errorf("relay channel rejected: %s", relayChannelResp.Status)
+	// Best effort and short: see consumeRelayChannelReply for why this must not
+	// be a blocking read.
+	if err = consumeRelayChannelReply(p2pClient, relayChannelReplyWait, opts.trace); err != nil {
+		return nil, err
 	}
 
 	// Step 9: Connect to agent for PTCP session
