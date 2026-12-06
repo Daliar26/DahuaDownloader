@@ -1,5 +1,7 @@
 package ru.dahuatools.downloader
 
+import com.company.NetSDK.CB_fDataCallBack
+import com.company.NetSDK.CB_fDownLoadPosCallBack
 import com.company.NetSDK.CB_fDisConnect
 import com.company.NetSDK.CB_fHaveReConnect
 import com.company.NetSDK.CB_fTimeDownLoadPosCallBack
@@ -15,11 +17,14 @@ import com.company.NetSDK.NET_OUT_LOGIN_WITH_HIGHLEVEL_SECURITY
 import com.company.NetSDK.NET_PARAM
 import com.company.NetSDK.NET_RECORDFILE_INFO
 import com.company.NetSDK.NET_TIME
+import com.company.NetSDK.NET_RECORD_TYPE
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.io.BufferedOutputStream
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -307,6 +312,116 @@ object NetSdk {
         }
         if (total > 0 && target.length() != total) {
             throw SdkException("Файл скачан не полностью: ${target.length()} из $total байт. Частичный файл сохранён для продолжения.")
+        }
+    }
+
+    /**
+     * Эксперимент: получает архив через PlayBackByTimeEx и сохраняет исходные
+     * callback-данные. Это НЕ DownloadByTimeEx и не гарантированный DAV-контейнер:
+     * результат сохраняется как .bin для последующей проверки формата.
+     */
+    suspend fun downloadPlaybackCallback(
+        login: Long,
+        channel0: Int,
+        from: LocalDateTime,
+        to: LocalDateTime,
+        target: File,
+        onProgress: (done: Long, total: Long) -> Unit
+    ) {
+        trace("PLAYBACK-CB", "Подготовка PlayBackByTimeEx: channel=$channel0; from=$from; to=$to")
+        if (!INetSDK.SetDeviceMode(login, EM_USEDEV_MODE.SDK_RECORD_STREAM_TYPE, 0)) {
+            throw SdkException("Playback: SetDeviceMode STREAM_TYPE=0: ${lastError()}")
+        }
+        if (!INetSDK.SetDeviceMode(login, EM_USEDEV_MODE.SDK_RECORD_TYPE, NET_RECORD_TYPE.NET_RECORD_TYPE_ALL)) {
+            throw SdkException("Playback: SetDeviceMode RECORD_TYPE=ALL: ${lastError()}")
+        }
+
+        target.parentFile?.mkdirs()
+        target.delete()
+        val finished = java.util.concurrent.CountDownLatch(1)
+        val bytesWritten = java.util.concurrent.atomic.AtomicLong(0L)
+        val totalBytes = java.util.concurrent.atomic.AtomicLong(-1L)
+        val lastDataAt = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+        val callbackFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val writeLock = Any()
+        val output = BufferedOutputStream(FileOutputStream(target), 1024 * 1024)
+
+        val positionCallback = CB_fDownLoadPosCallBack { _, totalKb, doneKb ->
+            if (totalKb > 0) totalBytes.set(totalKb.toLong() * 1024L)
+            if (doneKb >= 0) {
+                val total = totalBytes.get()
+                onProgress(bytesWritten.get(), total)
+            } else if (doneKb == -1) {
+                trace("PLAYBACK-CB", "Callback сообщил завершение воспроизведения")
+                finished.countDown()
+            } else if (doneKb == -2) {
+                callbackFailed.set(true)
+                trace("PLAYBACK-CB", "Callback сообщил ошибку записи (-2)", true)
+                finished.countDown()
+            }
+        }
+        val dataCallback = CB_fDataCallBack { _, dataType, buffer, length ->
+            try {
+                if (length > 0) {
+                    synchronized(writeLock) {
+                        output.write(buffer, 0, length)
+                        bytesWritten.addAndGet(length.toLong())
+                    }
+                    lastDataAt.set(System.currentTimeMillis())
+                    val total = totalBytes.get()
+                    onProgress(bytesWritten.get(), total)
+                }
+                1
+            } catch (e: Throwable) {
+                callbackFailed.set(true)
+                trace("PLAYBACK-CB", "Ошибка сохранения callback dataType=$dataType: ${e.message}", true)
+                0
+            }
+        }
+
+        var playbackHandle = 0L
+        try {
+            playbackHandle = INetSDK.PlayBackByTimeEx(
+                login, channel0, netTime(from), netTime(to), positionCallback, dataCallback
+            )
+            if (playbackHandle == 0L) {
+                throw SdkException("PlayBackByTimeEx не запустился (SDK ${lastError()})")
+            }
+            trace("PLAYBACK-CB", "PlayBackByTimeEx запущен; handle=$playbackHandle")
+            val startedAt = System.currentTimeMillis()
+            var reportAt = startedAt
+            var reportBytes = 0L
+            while (!finished.await(500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                currentCoroutineContext().ensureActive()
+                val now = System.currentTimeMillis()
+                if (now - lastDataAt.get() > 120_000L) {
+                    throw SdkException("Playback callback: нет видеоданных более 2 минут")
+                }
+                if (now - reportAt >= 10_000L) {
+                    val current = bytesWritten.get()
+                    val speed = (current - reportBytes) / 1024L * 1000L / (now - reportAt)
+                    trace("PLAYBACK-CB", "Получено ${current / 1024} КБ; скорость ~${speed} КБ/с")
+                    reportAt = now
+                    reportBytes = current
+                }
+                if (now - startedAt > 4 * 60 * 60 * 1000L) {
+                    throw SdkException("Playback callback: превышено время ожидания")
+                }
+                if (callbackFailed.get()) throw SdkException("Playback callback завершился ошибкой записи")
+            }
+            if (callbackFailed.get()) throw SdkException("Playback callback завершился ошибкой")
+            synchronized(writeLock) { output.flush() }
+            if (bytesWritten.get() == 0L) {
+                throw SdkException("PlayBackByTimeEx завершился без данных")
+            }
+            onProgress(bytesWritten.get(), bytesWritten.get())
+            trace("PLAYBACK-CB", "Завершено; bytes=${bytesWritten.get()}; файл=${target.absolutePath}")
+        } finally {
+            if (playbackHandle != 0L) {
+                runCatching { INetSDK.StopPlayBack(playbackHandle) }
+                    .onFailure { trace("PLAYBACK-CB", "StopPlayBack: ${it.message}", true) }
+            }
+            runCatching { synchronized(writeLock) { output.flush(); output.close() } }
         }
     }
 
