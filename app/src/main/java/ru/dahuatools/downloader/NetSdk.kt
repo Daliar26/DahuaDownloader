@@ -351,6 +351,13 @@ object NetSdk {
             if (doneKb >= 0) {
                 val total = totalBytes.get()
                 onProgress(bytesWritten.get(), total)
+                // On some NVR firmware PlayBackByTimeEx reaches the advertised
+                // byte total but never sends the documented -1 terminal callback.
+                // Treat an explicit total-size completion as terminal as well.
+                if (totalKb > 0 && doneKb >= totalKb) {
+                    trace("PLAYBACK-CB", "Callback достиг полного размера: $doneKb/$totalKb КБ; завершаю")
+                    finished.countDown()
+                }
             } else if (doneKb == -1) {
                 trace("PLAYBACK-CB", "Callback сообщил завершение воспроизведения")
                 finished.countDown()
