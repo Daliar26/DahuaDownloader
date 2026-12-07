@@ -49,6 +49,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var convertMp4 by mutableStateOf(prefs.getBoolean("mp4", true))
         private set
+    var playbackCallbackEnabled by mutableStateOf(prefs.getBoolean("playback_callback_experiment", false))
+        private set
     val mp4Available: Boolean = Mp4Converter.available()
 
     // --- подключение (пароль в память только на время ввода, на диск не пишется) ---
@@ -192,6 +194,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setConvert(on: Boolean) {
         convertMp4 = on
         prefs.edit().putBoolean("mp4", on).apply()
+    }
+
+    fun setPlaybackCallbackExperiment(on: Boolean) {
+        if (busy || running.isNotEmpty()) return
+        playbackCallbackEnabled = on
+        prefs.edit().putBoolean("playback_callback_experiment", on).apply()
+        addLog("Эксперимент PlayBackByTimeEx: ${if (on) "включён" else "выключен"}")
     }
 
     // ------------------------------------------------------------------ подключение
@@ -366,7 +375,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun onConnectionRestored() {
         viewModelScope.launch(Dispatchers.Main.immediate) {
             val candidates = jobs.filter {
-                it.status == JobStatus.ERROR && it.deviceFile != "__DOWNLOAD_BY_TIME__" &&
+                it.status == JobStatus.ERROR && it.deviceFile != "__DOWNLOAD_BY_TIME__" && it.deviceFile != "__PLAYBACK_CALLBACK__" &&
                     it.retryCount < MAX_AUTO_RETRIES && !running.containsKey(it.id)
             }
             if (candidates.isEmpty()) return@launch
@@ -567,7 +576,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val q = buildQuery() ?: return
         val fromText = q.from.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))
         val toText = q.to.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))
-        val marker = "__DOWNLOAD_BY_TIME__"
+        val marker = if (playbackCallbackEnabled) "__PLAYBACK_CALLBACK__" else "__DOWNLOAD_BY_TIME__"
         val existing = jobs.firstOrNull {
             it.deviceFile == marker && it.camera == q.channel0 + 1 &&
                 it.from == fromText && it.to == toText
@@ -722,7 +731,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val job = jobs.firstOrNull { it.id == id } ?: return@withPermit
                     if (job.status != JobStatus.QUEUED) return@withPermit
                     val tmpDav = tempDavFile(id)
-                    val byTime = job.deviceFile == "__DOWNLOAD_BY_TIME__"
+                    val playbackCallback = job.deviceFile == "__PLAYBACK_CALLBACK__"
+                    val byTime = job.deviceFile == "__DOWNLOAD_BY_TIME__" || playbackCallback
                     // DownloadByTimeEx has no byte-offset parameter; a retry must
                     // restart that interval into a clean DAV file. DownloadPieceFile
                     // is offset-based, so preserve its partial file across retries.
@@ -736,7 +746,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             else "Скачивание с регистратора…"
                         )
                     }
-                    DiagnosticLog.write("INFO", "DOWNLOAD", "Задача ${job.id}: старт; режим=${if (byTime) "DownloadByTimeEx, один файл" else "DownloadPieceFile"}; канал=${job.camera}; период=${job.from}..${job.to}; файл=${tmpDav.absolutePath}; resumeDisabled=${byTime}; resumeOffset=${if (byTime) 0L else tmpDav.length()}")
+                    DiagnosticLog.write("INFO", "DOWNLOAD", "Задача ${job.id}: старт; режим=${when { playbackCallback -> "PlayBackByTimeEx callback (эксперимент)"; byTime -> "DownloadByTimeEx, один файл"; else -> "DownloadPieceFile" }}; канал=${job.camera}; период=${job.from}..${job.to}; файл=${tmpDav.absolutePath}; resumeDisabled=${byTime}; resumeOffset=${if (byTime) 0L else tmpDav.length()}")
                     addLog(
                         "Старт: " + job.title +
                             if (resuming) " (продолжение с ${tmpDav.length() / 1024 / 1024} МБ)"
@@ -747,7 +757,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     withContext(Dispatchers.IO) {
                         ensureP2pSession()
                         suspend fun transfer(handle: Long) {
-                            if (byTime) {
+                            if (playbackCallback) {
+                                NetSdk.downloadPlaybackCallback(
+                                    handle, job.camera - 1,
+                                    NetSdk.parseDateTime(job.from), NetSdk.parseDateTime(job.to), tmpDav
+                                ) { done, total ->
+                                    val pct = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else 0
+                                    publishProgress(id, pct, progressLastAt, progressLastPct)
+                                }
+                            } else if (byTime) {
                                 NetSdk.downloadByTime(
                                     handle, job.camera - 1,
                                     NetSdk.parseDateTime(job.from), NetSdk.parseDateTime(job.to), tmpDav
@@ -813,7 +831,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     var ext = "dav"
                     var mime = "application/octet-stream"
                     var note = ""
-                    if (convertMp4 && Mp4Converter.available()) {
+                    if (playbackCallback) {
+                        ext = "bin"
+                        mime = "application/octet-stream"
+                        note = "\nЭкспериментальный сырой поток PlayBackByTimeEx; формат контейнера не подтверждён"
+                    } else if (convertMp4 && Mp4Converter.available()) {
                         update(id) {
                             it.copy(status = JobStatus.CONVERTING, progress = 100, message = "Конвертация в MP4…")
                         }

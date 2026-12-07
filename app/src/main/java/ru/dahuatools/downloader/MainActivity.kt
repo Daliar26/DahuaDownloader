@@ -564,6 +564,17 @@ private fun SettingsDialog(vm: AppViewModel) {
                         enabled = vm.mp4Available
                     )
                 }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Эксперимент: PlayBackByTimeEx", fontWeight = FontWeight.SemiBold)
+                        Hint("Сохраняет callback-поток отдельно от DownloadByTimeEx. Формат файла пока не подтверждён; включать только для теста.")
+                    }
+                    Switch(
+                        checked = vm.playbackCallbackEnabled,
+                        onCheckedChange = { vm.setPlaybackCallbackExperiment(it) },
+                        enabled = !vm.busy
+                    )
+                }
                 Hint("Файлы сохраняются в папку «Загрузки/Dahua».")
             }
         }
