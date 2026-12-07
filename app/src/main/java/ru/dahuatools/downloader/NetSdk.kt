@@ -60,6 +60,8 @@ object NetSdk {
     private val disconnectGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     // Не допускаем гонку SetDeviceMode между параллельными DownloadByTimeEx.
     private val byTimeDownloadMutex = Mutex()
+    // Playback callback streams share SDK device mode and are serialized per login.
+    private val playbackCallbackMutex = Mutex()
 
     @Volatile
     var onEvent: ((String) -> Unit)? = null
@@ -327,7 +329,7 @@ object NetSdk {
         to: LocalDateTime,
         target: File,
         onProgress: (done: Long, total: Long) -> Unit
-    ) {
+    ) = playbackCallbackMutex.withLock {
         trace("PLAYBACK-CB", "Подготовка PlayBackByTimeEx: channel=$channel0; from=$from; to=$to")
         if (!INetSDK.SetDeviceMode(login, EM_USEDEV_MODE.SDK_RECORD_STREAM_TYPE, 0)) {
             throw SdkException("Playback: SetDeviceMode STREAM_TYPE=0: ${lastError()}")
